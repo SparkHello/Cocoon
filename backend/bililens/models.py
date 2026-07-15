@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .util import extract_bvid, now_ms
+
+
+class APIModel(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+
+class EventType(StrEnum):
+    IMPRESSION = "IMPRESSION"
+    SERIOUS_IMPRESSION = "SERIOUS_IMPRESSION"
+    CLICK = "CLICK"
+    LIKE = "LIKE"
+    LESS = "LESS"
+    DISLIKE = "DISLIKE"
+    WATCH = "WATCH"
+
+
+class ClientEvent(APIModel):
+    event_id: str = Field(min_length=1, max_length=128)
+    impression_id: str = Field(min_length=1, max_length=128)
+    event_type: EventType
+    client_ts: int = Field(default_factory=now_ms, ge=0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("event_type", mode="before")
+    @classmethod
+    def normalize_event_type(cls, value: Any) -> Any:
+        aliases = {
+            "EXPOSURE": EventType.IMPRESSION,
+            "SERIOUS_EXPOSURE": EventType.SERIOUS_IMPRESSION,
+            "DOWNRANK": EventType.LESS,
+        }
+        return aliases.get(str(value).upper(), str(value).upper())
+
+    @field_validator("client_ts", mode="before")
+    @classmethod
+    def normalize_seconds(cls, value: Any) -> int:
+        if isinstance(value, str) and not value.isdigit():
+            try:
+                return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+            except ValueError as exc:
+                raise ValueError("client_ts 必须是 Unix 时间或 ISO-8601") from exc
+        numeric = int(value)
+        return numeric * 1000 if numeric and numeric < 10_000_000_000 else numeric
+
+
+class EventBatchRequest(APIModel):
+    events: list[ClientEvent] = Field(min_length=1, max_length=500)
+
+
+class EventError(APIModel):
+    event_id: str
+    error: str
+
+
+class EventBatchResponse(APIModel):
+    accepted: int
+    duplicates: int
+    errors: list[EventError] = Field(default_factory=list)
+
+
+class Video(APIModel):
+    bvid: str
+    title: str
+    up_mid: int | None = None
+    up_name: str = ""
+    duration: int = 0
+    tname: str = ""
+    tags: list[str] = Field(default_factory=list)
+    cover_url: str = ""
+    source: str = "manual"
+    url: str = ""
+    stat: dict[str, Any] = Field(default_factory=dict)
+    cid: int | None = None
+    pubdate: int | None = None
+
+
+class RankedCandidate(APIModel):
+    impression_id: str
+    position: int
+    ranker: Literal["bili", "mine"]
+    score: float
+    exploration: bool = False
+    reason: str = ""
+    official_position: int = 0
+    video: Video
+
+
+class FeedRunRequest(APIModel):
+    mode: Literal["auto", "shadow", "interleaving", "mine"] = "auto"
+    limit: int = Field(default=12, ge=1, le=24)
+    manual_bvids: list[str] = Field(default_factory=list, max_length=24)
+    manual_probe: bool = False
+
+
+class FeedRunResponse(APIModel):
+    run_id: str
+    mode: str
+    algorithm_version: str
+    seed: int
+    random_seed: int
+    candidates: list[RankedCandidate]
+    provider: dict[str, Any]
+
+
+class ManualCandidate(APIModel):
+    bvid: str | None = None
+    url: str | None = None
+    title: str | None = None
+    up_mid: int | None = None
+    up_name: str = ""
+    duration: int = Field(default=0, ge=0)
+    tname: str = ""
+    tags: list[str] = Field(default_factory=list)
+    cover_url: str = ""
+    cid: int | None = None
+    pubdate: int | None = None
+
+    @model_validator(mode="after")
+    def derive_and_validate_bvid(self) -> "ManualCandidate":
+        self.bvid = extract_bvid(self.bvid) or extract_bvid(self.url)
+        if not self.bvid:
+            raise ValueError("需要有效的 BVID 或 B 站视频 URL")
+        if not self.title:
+            self.title = f"手动候选 {self.bvid}"
+        return self
+
+
+class ManualImportRequest(APIModel):
+    items: list[ManualCandidate] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_single_input(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("input") and not value.get("items"):
+            tokens = str(value["input"]).replace(",", "\n").splitlines()
+            value = {**value, "items": [{"url": token.strip()} for token in tokens if token.strip()]}
+        return value
+
+    @model_validator(mode="after")
+    def require_items(self) -> "ManualImportRequest":
+        if not self.items:
+            raise ValueError("至少提供一个候选")
+        return self
+
+
+class ManualImportResponse(APIModel):
+    imported: int
+    bvids: list[str]
+
+
+class InstructionParseRequest(APIModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class InstructionAction(APIModel):
+    polarity: Literal["positive", "negative"]
+    scope_type: Literal["tag", "up", "tname", "duration", "cluster", "semantic"]
+    scope_value: str
+    condition: str = ""
+    exceptions: list[dict[str, Any]] = Field(default_factory=list)
+    weight: float = Field(default=0.7, ge=0, le=1)
+    hard_filter: bool = False
+
+
+class InstructionParseResponse(APIModel):
+    instruction_id: str
+    text: str
+    lifecycle: Literal["next_run", "persistent"]
+    parse_confidence: float
+    needs_confirmation: bool
+    clarification: str | None = None
+    actions: list[InstructionAction]
+
+
+class InstructionConfirmRequest(APIModel):
+    instruction_id: str
+    confirmed: bool = True
+    actions: list[InstructionAction] | None = None
+
+
+class InstructionUndoRequest(APIModel):
+    instruction_id: str
+
+
+class RollbackRequest(APIModel):
+    target_at: int = Field(ge=0)
+
+    @field_validator("target_at")
+    @classmethod
+    def normalize_seconds(cls, value: int) -> int:
+        return value * 1000 if value and value < 10_000_000_000 else value
+
+
+class RollbackApplyRequest(RollbackRequest):
+    preview_token: str = Field(min_length=16)
+
+
+class QuestionAnswerRequest(APIModel):
+    answer: str = Field(min_length=1, max_length=1000)
+    option_id: str | None = None
+
+
+class CloudSettingsRequest(APIModel):
+    deepseek_enabled: bool
+    kimi_enabled: bool
+
+
+class WatchHistoryItem(APIModel):
+    bvid: str
+    cid: int | None = None
+    progress: int
+    duration: int
+    viewed_at: int
+    source_id: str | None = None
+
+
+class HealthResponse(APIModel):
+    status: Literal["ok", "degraded"]
+    database: dict[str, Any]
+    provider: dict[str, Any]
+    cloud: dict[str, Any]
+    backup: dict[str, Any]
