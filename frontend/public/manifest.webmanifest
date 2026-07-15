@@ -1,0 +1,10 @@
+{
+  "name": "Cocoon 推荐实验室",
+  "short_name": "Cocoon",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#fb7299",
+  "lang": "zh-CN",
+  "description": "单用户、可解释的哔哩哔哩推荐闭环"
+}

@@ -1,0 +1,16 @@
+{
+  "items": [
+    {"bvid":"BV1xx411c7mD","title":"轻松建造：山谷里的生存小屋","up_mid":101,"up_name":"方块日记","duration":612,"tname":"单机游戏","tags":["MC生存","轻松","建筑"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1GJ411x7h7","title":"十分钟看懂红石自动农场","up_mid":102,"up_name":"红石研究所","duration":658,"tname":"单机游戏","tags":["我的世界","教程","红石"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV17x411w7KC","title":"下饭实况：第一次探索远古城市","up_mid":103,"up_name":"阿蓝玩游戏","duration":1240,"tname":"单机游戏","tags":["MC生存","实况","轻松"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1Q541167Qg","title":"把荒岛改造成温馨村庄","up_mid":104,"up_name":"岛屿改造家","duration":1880,"tname":"单机游戏","tags":["建造","生存","治愈"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1mK4y1C7Bz","title":"一口气看完硬核生存百日挑战","up_mid":105,"up_name":"硬核玩家","duration":3860,"tname":"单机游戏","tags":["MC生存","硬核","长篇"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1sK4y1s7C2","title":"五分钟学会三种实用小机关","up_mid":102,"up_name":"红石研究所","duration":318,"tname":"单机游戏","tags":["我的世界","教程","短视频"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1i7411G7N9","title":"和朋友联机总会发生的爆笑瞬间","up_mid":106,"up_name":"快乐联机组","duration":744,"tname":"网络游戏","tags":["联机","搞笑","轻松"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1V4411Z7VA","title":"从零开始的空岛生存 第一集","up_mid":107,"up_name":"空岛旅人","duration":1520,"tname":"单机游戏","tags":["MC生存","空岛","连载"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1b4411n7hV","title":"游戏里那些让人放松的声音","up_mid":108,"up_name":"声音收藏夹","duration":520,"tname":"音游","tags":["放松","声音","治愈"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1a4411Y7j7","title":"建筑配色为什么总是怪怪的","up_mid":101,"up_name":"方块日记","duration":802,"tname":"单机游戏","tags":["建筑","教程","配色"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1t4411r7Nh","title":"随机种子速通，但每分钟换一次规则","up_mid":109,"up_name":"挑战实验室","duration":970,"tname":"单机游戏","tags":["挑战","速通","搞笑"],"cover_url":"","source":"fixture"},
+    {"bvid":"BV1W4411B7pB","title":"夜晚电台：聊聊游戏里的陪伴感","up_mid":110,"up_name":"晚风电台","duration":2100,"tname":"日常","tags":["聊天","陪伴","轻松"],"cover_url":"","source":"fixture"}
+  ]
+}
