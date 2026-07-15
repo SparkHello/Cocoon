@@ -1,4 +1,4 @@
-# BiliLens architecture
+# Cocoon architecture
 
 ## Runtime shape
 

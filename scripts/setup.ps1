@@ -173,7 +173,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($ValidateOnly) {
-    Write-Host "BiliLens setup prerequisites are valid. No dependencies were changed."
+    Write-Host "Cocoon setup prerequisites are valid. No dependencies were changed."
     return
 }
 
@@ -221,6 +221,6 @@ if (-not $SkipFrontend) {
     }
 }
 
-Write-Host "BiliLens setup complete."
+Write-Host "Cocoon setup complete."
 Write-Host "Next: Copy-Item .env.example .env; then .\scripts\run.ps1"
 Write-Host "Tailscale is not configured automatically and no public access was opened."

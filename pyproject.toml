@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "bililens"
+name = "cocoon"
 version = "0.1.0"
 description = "A local, single-user Bilibili recommendation feedback loop"
 requires-python = ">=3.12,<3.13"
@@ -24,7 +24,7 @@ dev = [
 ]
 
 [project.scripts]
-bililens = "backend.bililens.main:run"
+cocoon = "backend.cocoon.main:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["backend"]

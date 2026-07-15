@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 import pytest
 
-from backend.bililens.llm import (
+from backend.cocoon.llm import (
     DeepSeekAdapter,
     DeterministicLLM,
     LLMError,

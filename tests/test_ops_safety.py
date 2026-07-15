@@ -27,14 +27,14 @@ def _env_values() -> dict[str, str]:
 def test_committed_environment_example_contains_no_secrets() -> None:
     values = _env_values()
 
-    assert values["BILILENS_BILI_COOKIE"] == ""
-    assert values["BILILENS_DEEPSEEK_API_KEY"] == ""
-    assert values["BILILENS_KIMI_API_KEY"] == ""
-    assert values["BILILENS_BILI_PROVIDER_ENABLED"] == "false"
-    assert values["BILILENS_DEEPSEEK_ENABLED"] == "false"
-    assert values["BILILENS_KIMI_ENABLED"] == "false"
-    assert values["BILILENS_OUTBOUND_ACTIONS_ENABLED"] == "false"
-    assert values["BILILENS_DATABASE_PATH"].endswith("bililens.sqlite3")
+    assert values["COCOON_BILI_COOKIE"] == ""
+    assert values["COCOON_DEEPSEEK_API_KEY"] == ""
+    assert values["COCOON_KIMI_API_KEY"] == ""
+    assert values["COCOON_BILI_PROVIDER_ENABLED"] == "false"
+    assert values["COCOON_DEEPSEEK_ENABLED"] == "false"
+    assert values["COCOON_KIMI_ENABLED"] == "false"
+    assert values["COCOON_OUTBOUND_ACTIONS_ENABLED"] == "false"
+    assert values["COCOON_DATABASE_PATH"].endswith("cocoon.sqlite3")
 
 
 def test_run_script_binds_only_to_loopback_and_does_not_invoke_tailscale() -> None:
@@ -115,7 +115,7 @@ def test_run_uses_env_port_in_whatif_mode_and_rejects_invalid_port() -> None:
     if not powershell:
         pytest.skip("Windows PowerShell is unavailable")
     environment = os.environ.copy()
-    environment["BILILENS_PORT"] = "8123"
+    environment["COCOON_PORT"] = "8123"
     command = [
         powershell,
         "-NoProfile",
@@ -139,7 +139,7 @@ def test_run_uses_env_port_in_whatif_mode_and_rejects_invalid_port() -> None:
     assert valid.returncode == 0, valid.stderr
     assert "http://127.0.0.1:8123" in valid.stdout
 
-    environment["BILILENS_PORT"] = "not-a-port"
+    environment["COCOON_PORT"] = "not-a-port"
     invalid = subprocess.run(
         command,
         cwd=ROOT,
@@ -150,4 +150,4 @@ def test_run_uses_env_port_in_whatif_mode_and_rejects_invalid_port() -> None:
         check=False,
     )
     assert invalid.returncode != 0
-    assert "BILILENS_PORT must be an integer" in (invalid.stdout + invalid.stderr)
+    assert "COCOON_PORT must be an integer" in (invalid.stdout + invalid.stderr)

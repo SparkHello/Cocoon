@@ -20,7 +20,7 @@ import type {
 } from './types'
 
 const API = '/api'
-const FIXTURE_KEY = 'bililens:fixture-mode'
+const FIXTURE_KEY = 'cocoon:fixture-mode'
 
 export const fixtureMode = () => localStorage.getItem(FIXTURE_KEY) === 'true'
 export const setFixtureMode = (enabled: boolean) => localStorage.setItem(FIXTURE_KEY, String(enabled))
@@ -283,7 +283,7 @@ async function withFixture<T>(real: () => Promise<T>, fallback: () => T): Promis
   try {
     return await real()
   } catch (error) {
-    console.info('BiliLens API unavailable; using local fixture.', error)
+    console.info('Cocoon API unavailable; using local fixture.', error)
     return fallback()
   }
 }

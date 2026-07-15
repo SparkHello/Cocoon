@@ -153,7 +153,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         db.close()
 
     application = FastAPI(
-        title="BiliLens",
+        title="Cocoon",
         version="0.1.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
@@ -174,7 +174,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     else:
         @application.get("/", include_in_schema=False)
         async def root() -> JSONResponse:
-            return JSONResponse({"name": "BiliLens", "status": "backend-ready"})
+            return JSONResponse({"name": "Cocoon", "status": "backend-ready"})
     return application
 
 

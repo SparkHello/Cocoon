@@ -28,7 +28,7 @@ The provider uses a single in-flight request and a conservative server-side inte
 
 ## Backup
 
-At 03:30 Asia/Shanghai the service creates a unique `.partial` SQLite backup with `VACUUM INTO`, runs `PRAGMA integrity_check` against the result, then atomically renames it. The default target is `D:\\BiliLensBackups`, which is expected to be on a separate physical disk.
+At 03:30 Asia/Shanghai the service creates a unique `.partial` SQLite backup with `VACUUM INTO`, runs `PRAGMA integrity_check` against the result, then atomically renames it. The default target is `D:\\CocoonBackups`, which is expected to be on a separate physical disk.
 
 Retention:
 

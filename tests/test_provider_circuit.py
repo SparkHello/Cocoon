@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from backend.bililens import providers as provider_module
-from backend.bililens.db import Database
-from backend.bililens.providers import CircuitBreaker, CircuitOpenError
+from backend.cocoon import providers as provider_module
+from backend.cocoon.db import Database
+from backend.cocoon.providers import CircuitBreaker, CircuitOpenError
 
 
 @pytest.fixture

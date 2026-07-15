@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend.bililens.attribution import attribute_history
+from backend.cocoon.attribution import attribute_history
 
 
 def test_history_is_attributed_to_one_nearest_click_not_every_matching_bvid() -> None:

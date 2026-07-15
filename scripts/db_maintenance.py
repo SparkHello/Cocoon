@@ -1,4 +1,4 @@
-"""Manual BiliLens backup and read-only restore-drill CLI.
+"""Manual Cocoon backup and read-only restore-drill CLI.
 
 Scheduled daily/monthly backups belong exclusively to the application process.
 This helper reuses the same BackupService, filename format, registry, and SQLite
@@ -53,8 +53,8 @@ def create_backup(
     require_separate_volume: bool = False,
 ) -> dict[str, Any]:
     """Create one registered manual backup through the application service."""
-    from backend.bililens.backup import BackupService
-    from backend.bililens.db import Database
+    from backend.cocoon.backup import BackupService
+    from backend.cocoon.db import Database
 
     database = database.expanduser().resolve()
     backup_dir = backup_dir.expanduser().resolve()
@@ -78,7 +78,7 @@ def create_backup(
 
 def newest_backup(backup_dir: Path) -> Path:
     timestamp_pattern = re.compile(
-        r"^bililens-(?:daily|monthly|manual)-(\d{8}-\d{6})-[^.]+\.sqlite3$"
+        r"^cocoon-(?:daily|monthly|manual)-(\d{8}-\d{6})-[^.]+\.sqlite3$"
     )
 
     def creation_key(path: Path) -> tuple[str, str]:
@@ -86,7 +86,7 @@ def newest_backup(backup_dir: Path) -> Path:
         return (match.group(1) if match else "", path.name)
 
     candidates = sorted(
-        (path for path in backup_dir.expanduser().glob("bililens-*.sqlite3") if path.is_file()),
+        (path for path in backup_dir.expanduser().glob("cocoon-*.sqlite3") if path.is_file()),
         key=creation_key,
         reverse=True,
     )
@@ -99,7 +99,7 @@ def restore_check(path: Path, *, database: Path | None = None) -> dict[str, Any]
     """Copy a snapshot to a temporary restore area and validate it read-only."""
     path = path.expanduser().resolve()
     integrity_check(path)
-    with tempfile.TemporaryDirectory(prefix="bililens-restore-check-") as temporary_dir:
+    with tempfile.TemporaryDirectory(prefix="cocoon-restore-check-") as temporary_dir:
         restored = Path(temporary_dir) / "restored.sqlite3"
         shutil.copy2(path, restored)
         integrity_check(restored)
@@ -123,7 +123,7 @@ def restore_check(path: Path, *, database: Path | None = None) -> dict[str, Any]
                 missing = sorted(required - tables)
                 if missing:
                     raise MaintenanceError(
-                        f"restore drill is missing required BiliLens tables: {', '.join(missing)}"
+                        f"restore drill is missing required Cocoon tables: {', '.join(missing)}"
                     )
                 row = connection.execute(
                     "SELECT value FROM schema_meta WHERE key='schema_version'"
@@ -135,8 +135,8 @@ def restore_check(path: Path, *, database: Path | None = None) -> dict[str, Any]
     registry_updated = False
     registry_warning: str | None = None
     if database is not None and database.expanduser().is_file():
-        from backend.bililens.backup import BackupService
-        from backend.bililens.db import Database
+        from backend.cocoon.backup import BackupService
+        from backend.cocoon.db import Database
 
         live: Database | None = None
         try:
@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
             selected = args.backup if args.backup else newest_backup(args.backup_dir)
             result = restore_check(selected, database=args.database)
     except Exception as exc:  # CLI boundary: return a stable, non-secret error.
-        print(f"BiliLens maintenance failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"Cocoon maintenance failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))
     return 0

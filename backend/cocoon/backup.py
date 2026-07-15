@@ -59,7 +59,7 @@ class BackupService:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(SHANGHAI)
         backup_id = new_id("backup")
-        stem = f"bililens-{kind}-{timestamp:%Y%m%d-%H%M%S}-{backup_id[-8:]}"
+        stem = f"cocoon-{kind}-{timestamp:%Y%m%d-%H%M%S}-{backup_id[-8:]}"
         temporary = (self.backup_dir / f".{stem}.tmp.sqlite3").resolve()
         final = (self.backup_dir / f"{stem}.sqlite3").resolve()
         if temporary.parent != self.backup_dir or final.parent != self.backup_dir:
@@ -146,7 +146,7 @@ class BackupService:
         _, last_day = calendar.monthrange(now.year, now.month)
         if now.day != last_day:
             return None
-        prefix = f"bililens-monthly-{now:%Y%m}"
+        prefix = f"cocoon-monthly-{now:%Y%m}"
         if any(self.backup_dir.glob(f"{prefix}*.sqlite3")):
             return None
         result = self.create_backup("monthly")

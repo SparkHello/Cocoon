@@ -5,8 +5,8 @@ from datetime import datetime
 
 import pytest
 
-from backend.bililens.config import SHANGHAI
-from backend.bililens.recommender import (
+from backend.cocoon.config import SHANGHAI
+from backend.cocoon.recommender import (
     Posterior,
     Recommender,
     context_bucket,

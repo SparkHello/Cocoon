@@ -1,1 +1,1 @@
-"""BiliLens backend package."""
+"""Cocoon backend package."""

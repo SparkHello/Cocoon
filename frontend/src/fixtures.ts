@@ -29,7 +29,7 @@ const videos = [
 export const fixtureFeed = (mode: string = 'shadow'): FeedRun => ({
   runId: `fixture-run-${Date.now()}`,
   mode,
-  algorithmVersion: 'bililens-v0.1-shadow',
+  algorithmVersion: 'cocoon-v0.1-shadow',
   randomSeed: 72491,
   createdAt: new Date().toISOString(),
   fixture: true,
@@ -163,7 +163,7 @@ export const fixtureHealth: SystemHealth = {
     kimi: { state: 'disabled', model: 'kimi-k2.6' },
   },
   pendingAttribution: 2,
-  backupPath: 'D:\\BiliLensBackups',
+  backupPath: 'D:\\CocoonBackups',
 }
 
 export const fixtureRollbackPreview = (targetAt: string): RollbackPreview => ({

@@ -57,7 +57,7 @@ import type {
 
 const routes: Array<{ id: AppRoute; label: string; short: string; icon: typeof Home }> = [
   { id: 'feed', label: '推荐流', short: '推荐', icon: Home },
-  { id: 'instructions', label: '告诉 BiliLens', short: '指令', icon: Sparkles },
+  { id: 'instructions', label: '告诉 Cocoon', short: '指令', icon: Sparkles },
   { id: 'preferences', label: '偏好治理', short: '偏好', icon: SlidersHorizontal },
   { id: 'insights', label: '洞察指标', short: '洞察', icon: BarChart3 },
   { id: 'settings', label: '设置与健康', short: '设置', icon: Settings },
@@ -102,11 +102,11 @@ function App() {
     const onHash = () => setRoute(routeFromHash())
     const onSyncError = () => setToast({ text: '反馈暂未同步，已安全保存在本机等待重试', tone: 'error' })
     window.addEventListener('hashchange', onHash)
-    window.addEventListener('bililens:event-sync-error', onSyncError)
+    window.addEventListener('cocoon:event-sync-error', onSyncError)
     void api.getHealth().then(setHealth)
     return () => {
       window.removeEventListener('hashchange', onHash)
-      window.removeEventListener('bililens:event-sync-error', onSyncError)
+      window.removeEventListener('cocoon:event-sync-error', onSyncError)
     }
   }, [])
 
@@ -164,9 +164,9 @@ function App() {
 
 function Logo() {
   return (
-    <div className="logo" aria-label="BiliLens">
+    <div className="logo" aria-label="Cocoon">
       <div className="logo-mark"><Eye size={21} strokeWidth={2.4} /></div>
-      <div><strong>BiliLens</strong><span>推荐实验室</span></div>
+      <div><strong>Cocoon</strong><span>推荐实验室</span></div>
     </div>
   )
 }
@@ -832,7 +832,7 @@ function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | nu
 
       <section className="panel storage-card wide">
         <div className="section-title"><div><h2>存储与备份</h2><p>每天上海时间 03:30 做完整性校验后原子备份。</p></div><History size={20} /></div>
-        <div className="storage-row"><div><span>备份位置</span><strong>{health?.backupPath || 'D:\\BiliLensBackups'}</strong></div><div><span>保留策略</span><strong>30 份日备份 · 12 份月备份</strong></div><div><span>待归因点击</span><strong>{health?.pendingAttribution ?? 0} 条</strong></div></div>
+        <div className="storage-row"><div><span>备份位置</span><strong>{health?.backupPath || 'D:\\CocoonBackups'}</strong></div><div><span>保留策略</span><strong>30 份日备份 · 12 份月备份</strong></div><div><span>待归因点击</span><strong>{health?.pendingAttribution ?? 0} 条</strong></div></div>
       </section>
     </div>
   )

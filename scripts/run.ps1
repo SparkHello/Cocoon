@@ -28,13 +28,13 @@ function Get-LocalSetting {
 }
 
 if (-not $PSBoundParameters.ContainsKey("Port")) {
-    $configuredPort = Get-LocalSetting "BILILENS_PORT"
+    $configuredPort = Get-LocalSetting "COCOON_PORT"
     if ([string]::IsNullOrWhiteSpace($configuredPort)) {
         $Port = 8000
     } else {
         $parsedPort = 0
         if (-not [int]::TryParse($configuredPort, [ref]$parsedPort)) {
-            throw "BILILENS_PORT must be an integer between 1 and 65535."
+            throw "COCOON_PORT must be an integer between 1 and 65535."
         }
         $Port = $parsedPort
     }
@@ -54,10 +54,10 @@ if (-not $SkipFrontendBuild) {
 }
 
 Set-Location $Root
-Write-Host "BiliLens: http://127.0.0.1:$Port"
+Write-Host "Cocoon: http://127.0.0.1:$Port"
 Write-Host "Optional phone access inside your tailnet: tailscale serve --bg http://127.0.0.1:$Port"
 Write-Host "Do not enable Tailscale Funnel or router port forwarding."
-if ($PSCmdlet.ShouldProcess("http://127.0.0.1:$Port", "start BiliLens")) {
-    & $Python -m uvicorn backend.bililens.main:app --host 127.0.0.1 --port $Port
+if ($PSCmdlet.ShouldProcess("http://127.0.0.1:$Port", "start Cocoon")) {
+    & $Python -m uvicorn backend.cocoon.main:app --host 127.0.0.1 --port $Port
     exit $LASTEXITCODE
 }

@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from backend.bililens import preferences as preference_module
-from backend.bililens.db import Database
-from backend.bililens.preferences import PreferenceService, beta_confidence
+from backend.cocoon import preferences as preference_module
+from backend.cocoon.db import Database
+from backend.cocoon.preferences import PreferenceService, beta_confidence
 
 
 @pytest.fixture

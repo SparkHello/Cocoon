@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.bililens.config import Settings
-from backend.bililens.main import create_app
-from backend.bililens.recommender import satisfaction_reward
+from backend.cocoon.config import Settings
+from backend.cocoon.main import create_app
+from backend.cocoon.recommender import satisfaction_reward
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def api(tmp_path: Path):
     settings = Settings(
         data_dir=tmp_path / "data",
-        database_path=tmp_path / "data" / "bililens.sqlite3",
+        database_path=tmp_path / "data" / "cocoon.sqlite3",
         fixture_path=ROOT / "backend" / "fixtures" / "candidates.json",
         static_dir=None,
         backup_dir=tmp_path / "backups",

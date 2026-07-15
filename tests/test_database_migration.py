@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from backend.bililens.db import SCHEMA_VERSION, Database
-from backend.bililens.preferences import PreferenceService, beta_confidence
+from backend.cocoon.db import SCHEMA_VERSION, Database
+from backend.cocoon.preferences import PreferenceService, beta_confidence
 
 
 def test_legacy_preference_events_gain_monotonic_sequence_without_reordering(

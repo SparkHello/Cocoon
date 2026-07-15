@@ -34,14 +34,14 @@ if (-not [string]::IsNullOrWhiteSpace($Backup)) {
     $arguments += @("--backup", $Backup)
 } else {
     if ([string]::IsNullOrWhiteSpace($BackupDir)) {
-        $configuredBackup = Get-LocalSetting "BILILENS_BACKUP_DIR"
-        $BackupDir = if ($configuredBackup) { $configuredBackup } else { "D:\BiliLensBackups" }
+        $configuredBackup = Get-LocalSetting "COCOON_BACKUP_DIR"
+        $BackupDir = if ($configuredBackup) { $configuredBackup } else { "D:\CocoonBackups" }
     }
     $arguments += @("--backup-dir", $BackupDir)
 }
 if ([string]::IsNullOrWhiteSpace($DatabasePath)) {
-    $configuredDatabase = Get-LocalSetting "BILILENS_DATABASE_PATH"
-    $DatabasePath = if ($configuredDatabase) { $configuredDatabase } else { Join-Path $Root "data\bililens.sqlite3" }
+    $configuredDatabase = Get-LocalSetting "COCOON_DATABASE_PATH"
+    $DatabasePath = if ($configuredDatabase) { $configuredDatabase } else { Join-Path $Root "data\cocoon.sqlite3" }
 }
 if (Test-Path -LiteralPath $DatabasePath) {
     $arguments += @("--database", $DatabasePath)

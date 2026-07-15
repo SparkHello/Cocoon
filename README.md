@@ -1,8 +1,8 @@
-# BiliLens
+# Cocoon
 
 破茧 · 把推荐算法的主动权拿回来。Take back your feed.
 
-BiliLens 是一个单用户、本地优先的 B 站推荐实验台：在官方候选顺序之上记录有效曝光、点击和观看结果，使用可解释的统计重排与结构化偏好形成个人反馈闭环。
+Cocoon 是一个单用户、本地优先的 B 站推荐实验台：在官方候选顺序之上记录有效曝光、点击和观看结果，使用可解释的统计重排与结构化偏好形成个人反馈闭环。
 
 > 项目默认使用 fixture 与手动导入。非官方 B 站读取适配器默认关闭，属于无稳定契约的实验能力；项目不实现验证码处理、TLS 指纹伪装或风控绕过，也不会自动向 B 站写回“不感兴趣”。
 
@@ -40,17 +40,17 @@ Copy-Item .env.example .env
 长期使用时，请让命令行安全提示输入凭据，不要把值写进 `.env`：
 
 ```powershell
-./.venv/Scripts/python.exe -m keyring set BiliLens bili_cookie
-./.venv/Scripts/python.exe -m keyring set BiliLens deepseek_api_key
-./.venv/Scripts/python.exe -m keyring set BiliLens kimi_api_key
+./.venv/Scripts/python.exe -m keyring set Cocoon bili_cookie
+./.venv/Scripts/python.exe -m keyring set Cocoon deepseek_api_key
+./.venv/Scripts/python.exe -m keyring set Cocoon kimi_api_key
 ```
 
 凭据保存在 Windows Credential Manager。`.env` 中对应的密钥字段只保留为空；它们仅用于临时本机开发回退。
 
 ## 数据与密钥
 
-- SQLite 默认位置：`./data/bililens.sqlite3`
-- 默认备份目录：`D:\BiliLensBackups`
+- SQLite 默认位置：`./data/cocoon.sqlite3`
+- 默认备份目录：`D:\CocoonBackups`
 - Cookie/API Key 不写入数据库、前端事件或日志。
 - 正常使用应把 Cookie/API Key 放入 Windows Credential Manager；`.env` 主要保存开关、模型名和路径，空白密钥字段仅作为本机开发回退，不能提交真实值。
 - 云模型仅接收按任务切片的公开候选元数据、用户指令和必要行为摘要。

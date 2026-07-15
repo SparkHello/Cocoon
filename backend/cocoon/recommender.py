@@ -10,7 +10,7 @@ from .config import SHANGHAI
 from .util import clamp
 
 
-ALGORITHM_VERSION = "bililens-v1"
+ALGORITHM_VERSION = "cocoon-v1"
 
 
 def satisfaction_reward(watch_seconds: float, duration_seconds: float) -> float:

@@ -194,7 +194,7 @@ class BiliReadProvider:
             base_url=self.base_url,
             timeout=httpx.Timeout(15),
             headers={
-                "User-Agent": "BiliLens/0.1 (local personal read-only experiment)",
+                "User-Agent": "Cocoon/0.1 (local personal read-only experiment)",
                 "Referer": "https://www.bilibili.com/",
                 **({"Cookie": cookie} if cookie else {}),
             },

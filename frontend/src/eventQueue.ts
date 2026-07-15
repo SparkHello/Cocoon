@@ -1,6 +1,6 @@
 import type { ClientEvent } from './types'
 
-const STORAGE_KEY = 'bililens:pending-events'
+const STORAGE_KEY = 'cocoon:pending-events'
 const ENDPOINT = '/api/events/batch'
 let queue: ClientEvent[] = []
 let flushing = false
@@ -15,11 +15,11 @@ try {
 
 const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify(queue.slice(-200)))
 const eventId = () => crypto.randomUUID?.() || `evt-${Date.now()}-${Math.random().toString(16).slice(2)}`
-const fixtureMode = () => localStorage.getItem('bililens:fixture-mode') === 'true'
+const fixtureMode = () => localStorage.getItem('cocoon:fixture-mode') === 'true'
 const signalSyncError = () => {
   if (Date.now() - lastErrorSignal < 60_000) return
   lastErrorSignal = Date.now()
-  window.dispatchEvent(new CustomEvent('bililens:event-sync-error'))
+  window.dispatchEvent(new CustomEvent('cocoon:event-sync-error'))
 }
 
 export function enqueueEvent(impressionId: string, eventType: string, metadata: Record<string, unknown> = {}) {

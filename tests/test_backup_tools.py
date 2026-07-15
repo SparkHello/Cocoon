@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.bililens.db import Database
+from backend.cocoon.db import Database
 from scripts.db_maintenance import (
     MaintenanceError,
     create_backup,
@@ -34,7 +34,7 @@ def _database(path: Path) -> None:
 
 
 def test_manual_backup_uses_application_format_registry_and_restore_drill(tmp_path: Path) -> None:
-    database = tmp_path / "live" / "bililens.sqlite3"
+    database = tmp_path / "live" / "cocoon.sqlite3"
     backup_dir = tmp_path / "backups"
     _database(database)
 
@@ -63,7 +63,7 @@ def test_manual_backup_uses_application_format_registry_and_restore_drill(tmp_pa
     finally:
         snapshot.close()
 
-    assert backup.name.startswith("bililens-manual-")
+    assert backup.name.startswith("cocoon-manual-")
     assert backup.suffix == ".sqlite3"
     assert result["kind"] == "manual"
     assert registered == ("manual", 1)
@@ -77,7 +77,7 @@ def test_manual_backup_uses_application_format_registry_and_restore_drill(tmp_pa
 
 
 def test_restore_check_rejects_corrupt_input(tmp_path: Path) -> None:
-    corrupt = tmp_path / "bililens-manual-corrupt.sqlite3"
+    corrupt = tmp_path / "cocoon-manual-corrupt.sqlite3"
     corrupt.write_bytes(b"not a sqlite database")
 
     with pytest.raises((MaintenanceError, sqlite3.DatabaseError)):
@@ -85,8 +85,8 @@ def test_restore_check_rejects_corrupt_input(tmp_path: Path) -> None:
 
 
 def test_newest_backup_uses_embedded_creation_time_across_kinds(tmp_path: Path) -> None:
-    older = tmp_path / "bililens-monthly-20260131-034000-aaaaaaaa.sqlite3"
-    newer = tmp_path / "bililens-manual-20260715-120000-bbbbbbbb.sqlite3"
+    older = tmp_path / "cocoon-monthly-20260131-034000-aaaaaaaa.sqlite3"
+    newer = tmp_path / "cocoon-manual-20260715-120000-bbbbbbbb.sqlite3"
     older.write_bytes(b"old")
     newer.write_bytes(b"new")
     future = 4_102_444_800

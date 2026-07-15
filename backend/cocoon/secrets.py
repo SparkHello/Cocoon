@@ -6,16 +6,16 @@ from typing import Final
 import keyring
 
 
-SERVICE_NAME: Final = "BiliLens"
+SERVICE_NAME: Final = "Cocoon"
 
 
 class CredentialStore:
     """Reads secrets from Windows Credential Manager, with env only for development."""
 
     ENV_NAMES = {
-        "bili_cookie": "BILILENS_BILI_COOKIE",
-        "deepseek_api_key": "BILILENS_DEEPSEEK_API_KEY",
-        "kimi_api_key": "BILILENS_KIMI_API_KEY",
+        "bili_cookie": "COCOON_BILI_COOKIE",
+        "deepseek_api_key": "COCOON_DEEPSEEK_API_KEY",
+        "kimi_api_key": "COCOON_KIMI_API_KEY",
     }
 
     def get(self, name: str) -> str | None:

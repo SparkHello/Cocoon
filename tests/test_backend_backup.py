@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from backend.bililens.backup import BackupError, BackupService
-from backend.bililens.db import Database
+from backend.cocoon.backup import BackupError, BackupService
+from backend.cocoon.db import Database
 
 
 @pytest.fixture
 def backup_service(tmp_path: Path) -> BackupService:
-    database = Database(tmp_path / "live" / "bililens.sqlite3")
+    database = Database(tmp_path / "live" / "cocoon.sqlite3")
     database.initialize()
     database.execute(
         "INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)",
@@ -74,7 +74,7 @@ def test_failed_integrity_check_never_publishes_partial_backup(
         backup_service.create_backup("daily")
 
     backup_dir = backup_service.backup_dir
-    assert not list(backup_dir.glob("bililens-daily-*.sqlite3"))
+    assert not list(backup_dir.glob("cocoon-daily-*.sqlite3"))
     assert not list(backup_dir.glob(".*.tmp.sqlite3"))
     failed = backup_service.db.fetch_one(
         "SELECT integrity_ok,error FROM backups ORDER BY created_at DESC LIMIT 1"
