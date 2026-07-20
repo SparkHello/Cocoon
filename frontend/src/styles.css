@@ -88,6 +88,8 @@ img { display: block; max-width: 100%; }
 .parse-top strong, .confidence-label { display: block; }
 .parse-top strong { margin-top: 5px; font-size: 14px; }
 .confidence-label { color: var(--pink-dark); font-size: 10px; font-weight: 700; letter-spacing: .06em; }
+.parser-badge { margin-left: 6px; padding: 1px 6px; border-radius: 99px; background: var(--pink-soft); font-style: normal; font-weight: 600; }
+.parser-badge.local { color: #8a6d3b; background: #fdf6e3; }
 .close-button { display: grid; width: 32px; height: 32px; flex: 0 0 auto; place-items: center; color: var(--muted); border: 0; border-radius: 9px; background: transparent; cursor: pointer; }
 .close-button:hover { background: #f2f3f5; }
 .parse-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 13px 0; }
@@ -169,6 +171,9 @@ img { display: block; max-width: 100%; }
 .card-actions button:hover { color: var(--pink-dark); background: var(--pink-soft); }
 .card-actions button.selected { color: var(--pink-dark); background: var(--pink-soft); }
 .card-actions button.danger { color: var(--red); background: #fff0f2; }
+.card-actions.watch-report { margin-top: 3px; padding-top: 7px; border-top: 1px dashed #f0f1f4; }
+.watch-report-label { display: flex; flex: 0 0 auto; align-items: center; padding: 0 3px; color: #a4a7b1; font-size: 9px; white-space: nowrap; }
+.card-actions.watch-report button:disabled:not(.selected) { opacity: 0.45; cursor: default; }
 .load-more { display: flex; align-self: center; align-items: center; gap: 7px; padding: 11px 18px; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; background: white; cursor: pointer; }
 
 .panel { padding: 22px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm); }
@@ -439,6 +444,7 @@ img { display: block; max-width: 100%; }
   .card-actions { gap: 0; }
   .card-actions button { font-size: 0; }
   .card-actions button svg { width: 15px; }
+  .watch-report-label { font-size: 8px; }
   .source-chip { max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .open-chip { display: none; }
   .panel { padding: 16px; border-radius: 15px; }

@@ -42,6 +42,7 @@ import {
 } from 'lucide-react'
 import { api, fixtureMode, setFixtureMode } from './api'
 import { enqueueEvent } from './eventQueue'
+import { armWatchEstimate, disarmWatchEstimate } from './watchEstimate'
 import type {
   AnomalyQuestion,
   AppRoute,
@@ -386,13 +387,58 @@ function useImpression(impressionId: string, runId: string, enabled = true) {
 function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandidate; runId: string; fixture: boolean; notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
   const ref = useImpression(candidate.impressionId, runId, !fixture)
   const [feedback, setFeedback] = useState<string | null>(null)
+  const [clicked, setClicked] = useState(false)
+  const [watchReport, setWatchReport] = useState<string | null>(null)
+  const [autoEstimate, setAutoEstimate] = useState<number | null>(null)
   const [imgFailed, setImgFailed] = useState(false)
   const colorClass = `thumb-tone-${(candidate.position % 6) + 1}`
+
+  useEffect(() => {
+    const onEstimated = (event: Event) => {
+      const detail = (event as CustomEvent<{ impressionId: string; watchSeconds: number }>).detail
+      if (!detail || detail.impressionId !== candidate.impressionId) return
+      setAutoEstimate(detail.watchSeconds)
+      notify(`已按离开时长估记观看约 ${formatDuration(detail.watchSeconds)}，不准可在卡片上修正`, 'info')
+    }
+    window.addEventListener('cocoon:watch-estimated', onEstimated)
+    return () => window.removeEventListener('cocoon:watch-estimated', onEstimated)
+  }, [candidate.impressionId, notify])
 
   const recordFeedback = (type: 'LIKE' | 'LESS' | 'DISLIKE', label: string) => {
     setFeedback(type)
     if (!fixture) enqueueEvent(candidate.impressionId, type, { run_id: runId, bvid: candidate.bvid, position: candidate.position })
     notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，这会作为${type === 'LIKE' ? '较强正向' : '负向'}证据`, fixture ? 'info' : 'success')
+  }
+
+  const recordClick = () => {
+    setClicked(true)
+    if (!fixture) {
+      enqueueEvent(candidate.impressionId, 'CLICK', { run_id: runId, bvid: candidate.bvid, position: candidate.position })
+      armWatchEstimate({
+        impressionId: candidate.impressionId,
+        bvid: candidate.bvid,
+        runId,
+        position: candidate.position,
+        duration: candidate.duration,
+      })
+    }
+  }
+
+  // 自报观看结果走已有的 WATCH 事件通道，让满意度信号不依赖实验性 B 站历史同步。
+  const recordWatch = (report: 'finished' | 'half' | 'skipped', fraction: number, label: string) => {
+    disarmWatchEstimate(candidate.impressionId)
+    setWatchReport(report)
+    if (!fixture) {
+      enqueueEvent(candidate.impressionId, 'WATCH', {
+        watch_seconds: Math.round(candidate.duration * fraction),
+        duration: candidate.duration,
+        run_id: runId,
+        bvid: candidate.bvid,
+        position: candidate.position,
+        self_report: report,
+      })
+    }
+    notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，已计入满意度信号`, fixture ? 'info' : 'success')
   }
 
   return (
@@ -402,7 +448,7 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
         href={candidate.url}
         target="_blank"
         rel="noreferrer"
-        onClick={() => { if (!fixture) enqueueEvent(candidate.impressionId, 'CLICK', { run_id: runId, bvid: candidate.bvid, position: candidate.position }) }}
+        onClick={recordClick}
         aria-label={`在哔哩哔哩打开：${candidate.title}`}
       >
         {candidate.coverUrl && !imgFailed ? <img src={candidate.coverUrl} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setImgFailed(true)} /> : (
@@ -416,7 +462,7 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
           <span className={cn('source-chip', candidate.source === '探索位' && 'explore')}><Sparkles size={12} />{candidate.source}</span>
           <span className="position">#{candidate.position}</span>
         </div>
-        <a className="video-title" href={candidate.url} target="_blank" rel="noreferrer" onClick={() => { if (!fixture) enqueueEvent(candidate.impressionId, 'CLICK', { run_id: runId, bvid: candidate.bvid, position: candidate.position }) }}>
+        <a className="video-title" href={candidate.url} target="_blank" rel="noreferrer" onClick={recordClick}>
           {candidate.title}
         </a>
         <div className="up-row"><UserRound size={14} /><span>{candidate.upName}</span>{candidate.category && <><span className="dot-separator">·</span><span>{candidate.category}</span></>}</div>
@@ -426,6 +472,22 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
           <button disabled={feedback === 'LESS'} className={feedback === 'LESS' ? 'selected' : ''} onClick={() => recordFeedback('LESS', '会少推荐一些相似内容')}><EyeOff size={16} />少推</button>
           <button disabled={feedback === 'DISLIKE'} className={feedback === 'DISLIKE' ? 'selected danger' : ''} onClick={() => recordFeedback('DISLIKE', '已标记不感兴趣')}><ThumbsDown size={16} />不感兴趣</button>
         </div>
+        {clicked && candidate.duration > 0 && (
+          <div className="card-actions watch-report" aria-label="观看自报">
+            <span className="watch-report-label">
+              {watchReport !== null
+                ? '已记录'
+                : autoEstimate === null
+                  ? '看得怎么样？'
+                  : autoEstimate >= candidate.duration
+                    ? '已估记 看完？'
+                    : `已估记 ${formatDuration(autoEstimate)}`}
+            </span>
+            <button disabled={watchReport !== null} className={watchReport === 'finished' ? 'selected' : ''} onClick={() => recordWatch('finished', 1, '看完了')}><Check size={16} />看完了</button>
+            <button disabled={watchReport !== null} className={watchReport === 'half' ? 'selected' : ''} onClick={() => recordWatch('half', 0.5, '看了一半')}><Clock3 size={16} />看了一半</button>
+            <button disabled={watchReport !== null} className={watchReport === 'skipped' ? 'selected danger' : ''} onClick={() => recordWatch('skipped', 0.05, '几乎没看')}><X size={16} />没怎么看</button>
+          </div>
+        )}
       </div>
     </article>
   )
@@ -436,6 +498,9 @@ function InstructionComposer({ compact = false, onApplied, notify }: {
   onApplied?: () => void
   notify: (text: string, tone?: 'success' | 'error' | 'info') => void
 }) {
+  // 推荐页快捷框的语境是"这一轮想看什么"，默认仅下一轮；
+  // 管理页默认长期（仍需确认）。写了"以后/长期/总是"等词时两处都判为长期。
+  const defaultLifecycle = compact ? 'next_run' as const : 'persistent' as const
   const [text, setText] = useState('')
   const [parsed, setParsed] = useState<ParsedInstruction | null>(null)
   const [busy, setBusy] = useState(false)
@@ -447,7 +512,7 @@ function InstructionComposer({ compact = false, onApplied, notify }: {
     setBusy(true)
     setApplied(false)
     try {
-      const result = await api.parseInstruction(text.trim())
+      const result = await api.parseInstruction(text.trim(), defaultLifecycle)
       setParsed(result)
       if (!result.requiresConfirmation && result.parseConfidence >= 0.9) {
         await api.confirmInstruction(result.parseId, result.actions)
@@ -499,7 +564,13 @@ function InstructionComposer({ compact = false, onApplied, notify }: {
       {parsed && (
         <div className={cn('parse-card', applied && 'applied')}>
           <div className="parse-top">
-            <div><span className="confidence-label">解析把握 {pct(parsed.parseConfidence)}</span><strong>{parsed.clarification || parsed.actions.map((item) => item.summary).join('；')}</strong></div>
+            <div>
+              <span className="confidence-label">
+                解析把握 {pct(parsed.parseConfidence)}
+                {parsed.parser && <em className={cn('parser-badge', parsed.parser === 'fallback' && 'local')}>{parsed.parser === 'fallback' ? '本地规则' : 'DeepSeek'}</em>}
+              </span>
+              <strong>{parsed.clarification || parsed.actions.map((item) => item.summary).join('；')}</strong>
+            </div>
             <button className="close-button" onClick={() => setParsed(null)} aria-label="关闭"><X size={17} /></button>
           </div>
           <div className="parse-actions">

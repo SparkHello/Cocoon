@@ -57,6 +57,7 @@ export interface ParsedInstruction {
   parseConfidence: number
   requiresConfirmation: boolean
   clarification?: string
+  parser?: string
   actions: InstructionAction[]
 }
 

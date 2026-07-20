@@ -152,6 +152,7 @@ function normalizeInstruction(rawValue: unknown): ParsedInstruction {
     parseConfidence: num(raw.parse_confidence ?? raw.parseConfidence),
     requiresConfirmation: raw.needs_confirmation === true || raw.requires_confirmation === true || raw.requiresConfirmation === true,
     clarification: str(raw.clarification) || undefined,
+    parser: str(raw.parser) || undefined,
     actions,
   }
 }
@@ -311,8 +312,8 @@ export const api = {
     () => [] as FeedCandidate[],
   ),
 
-  parseInstruction: (text: string) => writeOrFixture(
-    async () => normalizeInstruction(await request<unknown>('/instructions/parse', { method: 'POST', body: JSON.stringify({ text }) })),
+  parseInstruction: (text: string, defaultLifecycle: 'next_run' | 'persistent' = 'persistent') => writeOrFixture(
+    async () => normalizeInstruction(await request<unknown>('/instructions/parse', { method: 'POST', body: JSON.stringify({ text, default_lifecycle: defaultLifecycle }) })),
     () => fixtureParse(text),
   ),
 
