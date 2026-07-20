@@ -327,7 +327,9 @@ class FeedService:
         at = datetime.fromtimestamp(timestamp / 1000, SHANGHAI)
         preferences = self.preferences.list(active_only=True)
         temporary_ids = [item["id"] for item in preferences if item.get("consume_after_run")]
-        if mode == "mine":
+        # Interleaving must evaluate the same ranker that "mine" later runs,
+        # so semantic matching applies to both, never to shadow observation.
+        if mode in {"mine", "interleaving"}:
             await self._apply_semantic_matches(candidates, preferences)
         recommender = Recommender(self._posteriors())
         display_limit = min(request.limit, 12)
@@ -889,8 +891,13 @@ class InstructionService:
         self.db, self.preferences, self.deepseek = db, preferences, deepseek
         self.fallback = DeterministicLLM()
 
-    async def parse(self, text: str) -> dict[str, Any]:
-        parsed = await parse_with_fallback(text, deepseek=self.deepseek, fallback=self.fallback)
+    async def parse(self, text: str, default_lifecycle: str = "persistent") -> dict[str, Any]:
+        parsed = await parse_with_fallback(
+            text,
+            deepseek=self.deepseek,
+            fallback=self.fallback,
+            default_lifecycle=default_lifecycle,
+        )
         instruction_id, timestamp = new_id("instruction"), now_ms()
         status = (
             "awaiting_clarification"
@@ -924,7 +931,7 @@ class InstructionService:
         return {
             "instruction_id": instruction_id, "text": text, "lifecycle": parsed.lifecycle,
             "parse_confidence": parsed.parse_confidence, "needs_confirmation": parsed.needs_confirmation,
-            "clarification": parsed.clarification,
+            "clarification": parsed.clarification, "parser": parsed.parser,
             "actions": [action.model_dump() for action in parsed.actions], "status": status,
         }
 
@@ -1100,7 +1107,8 @@ class QuestionService:
             return None
         latest_reward = float(self.db.scalar(
             "SELECT reward FROM watch_observations WHERE impression_id=? AND ambiguous=0 "
-            "ORDER BY observed_at DESC,id DESC LIMIT 1", (impression_id,)
+            "ORDER BY (source_observation_id LIKE 'history:%') DESC,observed_at DESC,id DESC LIMIT 1",
+            (impression_id,)
         ) or 0)
         if latest_reward < 0.6:
             return None
@@ -1353,7 +1361,10 @@ class QuestionService:
                                 "content": (
                                     "把用户对一次推荐差异问题的回答拆成最多3个偏好动作。"
                                     "只返回JSON {actions:[{polarity,scope_type,scope_value,condition,"
-                                    "exceptions,weight,hard_filter}]}，不要补充用户未表达的偏好。"
+                                    "exceptions,weight,hard_filter}]}。polarity 只能是 positive 或 "
+                                    "negative；scope_type 只能是 tag、up、tname、duration、semantic "
+                                    "之一，拿不准就用 semantic；condition 与 exceptions 没有内容时分别"
+                                    "用空字符串和空数组，不要输出 null。不要补充用户未表达的偏好。"
                                 ),
                             },
                             {
@@ -1464,10 +1475,13 @@ class MetricsService:
             "SELECT COUNT(DISTINCT impression_id) FROM interaction_events WHERE event_type='CLICK' AND occurred_at>=?",
             (since,),
         ) or 0)
+        # History-sync progress is exact; a client-side away-time estimate must
+        # never shadow it just because it was observed later.
         rows = self.db.fetch_all(
             "WITH latest_watch AS ("
             " SELECT * FROM (SELECT w.*,ROW_NUMBER() OVER(PARTITION BY impression_id "
-            " ORDER BY observed_at DESC,id DESC) AS rn FROM watch_observations w "
+            " ORDER BY (source_observation_id LIKE 'history:%') DESC,observed_at DESC,id DESC) AS rn "
+            " FROM watch_observations w "
             " WHERE ambiguous=0 AND impression_id IS NOT NULL) WHERE rn=1) "
             "SELECT r.ranker,f.mode,i.id AS impression_id,i.occurred_at,COALESCE(w.reward,0) AS reward,"
             "w.progress,w.duration,EXISTS(SELECT 1 FROM interaction_events e "
@@ -1554,7 +1568,8 @@ class MetricsService:
         ) or 0)
         daily = self.db.fetch_all(
             "WITH latest_watch AS (SELECT * FROM (SELECT w.*,ROW_NUMBER() OVER(PARTITION BY impression_id "
-            "ORDER BY observed_at DESC,id DESC) rn FROM watch_observations w WHERE ambiguous=0) WHERE rn=1) "
+            "ORDER BY (source_observation_id LIKE 'history:%') DESC,observed_at DESC,id DESC) rn "
+            "FROM watch_observations w WHERE ambiguous=0) WHERE rn=1) "
             "SELECT date(i.occurred_at/1000,'unixepoch','+8 hours') AS date,COUNT(*) AS impressions,"
             "COUNT(w.id) AS watches,AVG(COALESCE(w.reward,0)) AS reward FROM impressions i "
             "LEFT JOIN latest_watch w ON w.impression_id=i.id WHERE i.occurred_at>=? GROUP BY date ORDER BY date",

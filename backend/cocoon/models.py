@@ -159,6 +159,8 @@ class ManualImportResponse(APIModel):
 
 class InstructionParseRequest(APIModel):
     text: str = Field(min_length=1, max_length=1000)
+    # 由输入框语境决定：推荐页快捷框默认仅下一轮，管理页默认长期。
+    default_lifecycle: Literal["next_run", "persistent"] = "persistent"
 
 
 class InstructionAction(APIModel):
@@ -169,6 +171,35 @@ class InstructionAction(APIModel):
     exceptions: list[dict[str, Any]] = Field(default_factory=list)
     weight: float = Field(default=0.7, ge=0, le=1)
     hard_filter: bool = False
+
+    # 云模型会发明枚举外的 scope_type 并把空字段写成 null；这些小越界
+    # 不应让整条指令退回关键词兜底解析器，宽容归一而不是拒绝。
+    @field_validator("scope_type", mode="before")
+    @classmethod
+    def coerce_scope_type(cls, value: Any) -> Any:
+        allowed = {"tag", "up", "tname", "duration", "cluster", "semantic"}
+        normalized = str(value or "").strip().casefold()
+        return normalized if normalized in allowed else "semantic"
+
+    @field_validator("condition", mode="before")
+    @classmethod
+    def coerce_condition(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("exceptions", mode="before")
+    @classmethod
+    def coerce_exceptions(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("weight", mode="before")
+    @classmethod
+    def coerce_weight(cls, value: Any) -> Any:
+        if value is None:
+            return 0.7
+        try:
+            return min(1.0, max(0.0, float(value)))
+        except (TypeError, ValueError):
+            return 0.7
 
 
 class InstructionParseResponse(APIModel):

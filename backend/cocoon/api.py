@@ -44,7 +44,9 @@ def build_router() -> APIRouter:
 
     @router.post("/instructions/parse")
     async def parse_instruction(payload: InstructionParseRequest, request: Request):
-        return await _services(request).instructions.parse(payload.text)
+        return await _services(request).instructions.parse(
+            payload.text, payload.default_lifecycle
+        )
 
     @router.post("/instructions/confirm")
     async def confirm_instruction(payload: InstructionConfirmRequest, request: Request):

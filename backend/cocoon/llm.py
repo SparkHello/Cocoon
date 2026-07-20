@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import logging
 import random
 import re
 from dataclasses import dataclass
@@ -11,6 +12,9 @@ import httpx
 
 from .models import InstructionAction
 from .secrets import CredentialStore
+
+
+logger = logging.getLogger("cocoon.llm")
 
 
 class LLMError(RuntimeError):
@@ -23,6 +27,7 @@ class ParsedInstruction:
     parse_confidence: float
     actions: list[InstructionAction]
     clarification: str | None = None
+    parser: str = "fallback"
 
     @property
     def needs_confirmation(self) -> bool:
@@ -162,15 +167,22 @@ class DeterministicLLM:
     """Privacy-preserving and testable fallback for parsing and question wording."""
 
     TEMPORARY_MARKERS = ("今天", "这次", "下一次", "下一轮", "暂时", "现在")
+    PERSISTENT_MARKERS = ("以后", "长期", "总是", "一直", "永远", "往后", "从今")
     NEGATIVE_MARKERS = ("不喜欢", "不要", "少来", "讨厌", "避开", "不想看", "跳过")
     HARD_MARKERS = ("完全不要", "永远不要", "屏蔽", "过滤掉", "绝对不看")
 
-    def lifecycle(self, text: str) -> str:
-        return "next_run" if any(marker in text for marker in self.TEMPORARY_MARKERS) else "persistent"
+    def lifecycle(self, text: str, default: str = "persistent") -> str:
+        # 显式持久词优先于临时词（"从现在起以后都…"是持久语义）；
+        # 两类词都没有时由调用方的语境决定默认值。
+        if any(marker in text for marker in self.PERSISTENT_MARKERS):
+            return "persistent"
+        if any(marker in text for marker in self.TEMPORARY_MARKERS):
+            return "next_run"
+        return default if default in {"next_run", "persistent"} else "persistent"
 
-    def parse_instruction(self, text: str) -> ParsedInstruction:
+    def parse_instruction(self, text: str, default_lifecycle: str = "persistent") -> ParsedInstruction:
         normalized = " ".join(text.strip().split())
-        lifecycle = self.lifecycle(normalized)
+        lifecycle = self.lifecycle(normalized, default_lifecycle)
         polarity = "negative" if any(marker in normalized for marker in self.NEGATIVE_MARKERS) else "positive"
         hard_filter = polarity == "negative" and any(marker in normalized for marker in self.HARD_MARKERS)
         mappings = [
@@ -205,7 +217,10 @@ class DeterministicLLM:
             )
         if not actions:
             cleaned = normalized
-            for marker in (*self.TEMPORARY_MARKERS, *self.NEGATIVE_MARKERS, *self.HARD_MARKERS):
+            for marker in (
+                *self.TEMPORARY_MARKERS, *self.PERSISTENT_MARKERS,
+                *self.NEGATIVE_MARKERS, *self.HARD_MARKERS,
+            ):
                 cleaned = cleaned.replace(marker, "")
             cleaned = cleaned.strip(" ，。！？点来给我看") or normalized
             actions.append(
@@ -238,10 +253,11 @@ async def parse_with_fallback(
     *,
     deepseek: DeepSeekAdapter | None,
     fallback: DeterministicLLM,
+    default_lifecycle: str = "persistent",
 ) -> ParsedInstruction:
-    lifecycle = fallback.lifecycle(text)
+    lifecycle = fallback.lifecycle(text, default_lifecycle)
     if not deepseek or not deepseek.enabled:
-        return fallback.parse_instruction(text)
+        return fallback.parse_instruction(text, default_lifecycle)
     try:
         payload = await deepseek.complete_json(
             [
@@ -250,7 +266,11 @@ async def parse_with_fallback(
                     "content": (
                         "把单用户的视频偏好指令拆成最多3个原子动作。只返回JSON："
                         "{parse_confidence,actions:[{polarity,scope_type,scope_value,condition,"
-                        "exceptions,weight,hard_filter}]}。不要加入用户未表达的偏好。"
+                        "exceptions,weight,hard_filter}]}。字段约束：polarity 只能是 positive 或 "
+                        "negative；scope_type 只能是 tag、up、tname、duration、semantic 之一，"
+                        "拿不准就用 semantic；condition 没有内容时用空字符串；exceptions 没有内容"
+                        "时用空数组，不要输出 null；weight 是 0 到 1 的数字。"
+                        "不要加入用户未表达的偏好。"
                     ),
                 },
                 {"role": "user", "content": text},
@@ -261,6 +281,11 @@ async def parse_with_fallback(
         if not actions or not 0 <= confidence <= 1:
             raise ValueError("invalid parsed instruction")
         clarification = "我没有完全理解，你希望我偏向还是避开哪类视频？" if confidence < 0.7 else None
-        return ParsedInstruction(lifecycle, confidence, actions, clarification)
-    except (LLMError, ValueError, TypeError):
-        return fallback.parse_instruction(text)
+        return ParsedInstruction(lifecycle, confidence, actions, clarification, parser="deepseek")
+    except (LLMError, ValueError, TypeError) as exc:
+        # 静默兜底曾掩盖过云端解析长期失效；至少在日志里留下原因类型。
+        logger.warning(
+            "cloud instruction parse fell back to the deterministic parser: %s",
+            type(exc).__name__,
+        )
+        return fallback.parse_instruction(text, default_lifecycle)

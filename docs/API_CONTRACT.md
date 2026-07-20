@@ -40,6 +40,10 @@ The response contains `run_id`, the actually selected `mode`, `algorithm_version
 
 Canonical browser types are `IMPRESSION`, `SERIOUS_IMPRESSION`, `CLICK`, `WATCH`, `LIKE`, `DISLIKE` and `LESS`. The older names `EXPOSURE`, `SERIOUS_EXPOSURE` and `DOWNRANK` are normalized for compatibility. `client_ts` accepts epoch milliseconds or ISO-8601. Reusing an `event_id` is idempotent; the response lists rejected event IDs without discarding accepted siblings.
 
+A `WATCH` event may be user-self-reported from a clicked card (finished / half / barely watched). Its metadata must carry `watch_seconds` and `duration` in seconds; the browser marks the origin with `self_report`. This keeps attributable watch observations available while the experimental Bilibili history sync stays disabled.
+
+After a click hides the page, the browser also submits an automatic estimate on return (`self_report: "auto_away"`) using the time spent away, clamped to the video duration and only inside a plausibility window (at most `duration * 1.5 + 120s`; longer absences are discarded entirely). Estimates carry reduced `signal_quality` (0.6, or 0.45 when the absence clearly exceeds the video length and "finished" cannot be distinguished from "interrupted") and `attribution_confidence` (0.7). An explicit correction simply appends a later observation. Per-impression metrics prefer exact history-sync observations over client estimates, then fall back to the latest observation.
+
 ## Instructions and preferences
 
 - `POST /api/instructions/parse`: raw Chinese text to a non-authoritative draft.

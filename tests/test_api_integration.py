@@ -301,6 +301,153 @@ def test_interleaving_metrics_count_real_interleaved_samples(api) -> None:
     assert payload["interleaving_samples"] == 1
 
 
+def test_watch_signal_quality_scales_posterior_evidence(api) -> None:
+    client, services = api
+    feed = _feed(client, limit=2)
+    first, second = feed["candidates"][0], feed["candidates"][1]
+    now = time.time_ns() // 1_000_000
+    events = [
+        _event(
+            "watch-manual-report",
+            first["impression_id"],
+            "WATCH",
+            client_ts=now,
+            metadata={"watch_seconds": 60, "duration": first["video"]["duration"]},
+        ),
+        _event(
+            "watch-auto-away",
+            second["impression_id"],
+            "WATCH",
+            client_ts=now + 1,
+            metadata={
+                "watch_seconds": 60,
+                "duration": second["video"]["duration"],
+                "self_report": "auto_away",
+                "signal_quality": 0.6,
+                "attribution_confidence": 0.7,
+            },
+        ),
+    ]
+    assert client.post("/api/events/batch", json={"events": events}).json() == {
+        "accepted": 2,
+        "duplicates": 0,
+        "errors": [],
+    }
+
+    def global_evidence() -> float:
+        row = services.db.fetch_one(
+            "SELECT evidence_count FROM feature_posteriors WHERE feature_key='global'"
+        )
+        assert row is not None
+        return float(row["evidence_count"])
+
+    assert global_evidence() == pytest.approx(1.6)
+    assert services.events.rebuild_posteriors() == 2
+    assert global_evidence() == pytest.approx(1.6)
+    stored_confidence = services.db.scalar(
+        "SELECT attribution_confidence FROM watch_observations WHERE source_observation_id='watch-auto-away'"
+    )
+    assert stored_confidence == pytest.approx(0.7)
+
+
+def test_history_watch_precision_beats_later_client_estimate(api) -> None:
+    client, services = api
+    feed = _feed(client, limit=1)
+    candidate = feed["candidates"][0]
+    impression_id = candidate["impression_id"]
+    duration = candidate["video"]["duration"]
+    now = time.time_ns() // 1_000_000
+
+    events = [
+        _event(
+            "precedence-exposure",
+            impression_id,
+            "IMPRESSION",
+            client_ts=now,
+            metadata={"visible_ms": 1_000},
+        ),
+        _event(
+            "precedence-estimate",
+            impression_id,
+            "WATCH",
+            client_ts=now + 600_000,
+            metadata={
+                "watch_seconds": duration,
+                "duration": duration,
+                "self_report": "auto_away",
+                "signal_quality": 0.45,
+            },
+        ),
+    ]
+    assert client.post("/api/events/batch", json={"events": events}).json() == {
+        "accepted": 2,
+        "duplicates": 0,
+        "errors": [],
+    }
+
+    services.db.execute(
+        "INSERT INTO watch_observations(id,source_observation_id,impression_id,bvid,cid,progress,"
+        "duration,reward,attribution_confidence,ambiguous,observed_at,raw_json) "
+        "VALUES(?,?,?,?,NULL,?,?,?,?,0,?,'{}')",
+        (
+            "watch-history-precise",
+            f"history:{candidate['video']['bvid']}:1:{now}",
+            impression_id,
+            candidate["video"]["bvid"],
+            30,
+            duration,
+            satisfaction_reward(30, duration),
+            0.8,
+            now + 60_000,
+        ),
+    )
+
+    payload = client.get("/api/metrics?days=30").json()
+    assert payload["average_reward"] == pytest.approx(satisfaction_reward(30, duration))
+    assert payload["average_reward"] < satisfaction_reward(duration, duration)
+
+
+def test_semantic_matching_covers_interleaving_and_mine_but_not_shadow(api) -> None:
+    client, services = api
+
+    class RecordingDeepSeek:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.calls: list[object] = []
+
+        async def complete_json(self, messages, *, max_tokens: int = 800):
+            self.calls.append(messages)
+            return {"matches": []}
+
+    stub = RecordingDeepSeek()
+    services.feed.deepseek = stub
+    services.preferences.create_from_actions(
+        [
+            {
+                "polarity": "negative",
+                "scope_type": "semantic",
+                "scope_value": "太肝",
+                "condition": "投入度高或长篇连载",
+                "exceptions": [],
+                "weight": 0.8,
+            }
+        ],
+        lifecycle="persistent",
+        source="confirmed",
+        evidence_id="semantic-gating-test",
+    )
+
+    _feed(client, mode="shadow")
+    assert len(stub.calls) == 0
+
+    _feed(client, mode="interleaving")
+    assert len(stub.calls) == 1
+
+    _feed(client, mode="mine")
+    assert len(stub.calls) == 2
+
+
 def test_event_retry_is_atomic_when_preference_projection_fails_once(
     api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -365,6 +512,28 @@ def test_event_retry_is_atomic_when_preference_projection_fails_once(
         "AND event_type='EVIDENCE_ADDED'",
         (preference_id,),
     ) == 1
+
+
+def test_feed_quick_instruction_defaults_to_next_run(api) -> None:
+    client, _services = api
+
+    quick = client.post(
+        "/api/instructions/parse",
+        json={"text": "来点轻松的", "default_lifecycle": "next_run"},
+    ).json()
+    assert quick["lifecycle"] == "next_run"
+    assert quick["status"] == "applied"
+
+    manage = client.post("/api/instructions/parse", json={"text": "来点轻松的"}).json()
+    assert manage["lifecycle"] == "persistent"
+    assert manage["needs_confirmation"] is True
+
+    durable = client.post(
+        "/api/instructions/parse",
+        json={"text": "以后多来点轻松的", "default_lifecycle": "next_run"},
+    ).json()
+    assert durable["lifecycle"] == "persistent"
+    assert durable["needs_confirmation"] is True
 
 
 def test_instruction_confirm_and_token_guarded_rollback(api) -> None:
