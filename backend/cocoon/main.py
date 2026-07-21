@@ -66,7 +66,12 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     )
     fixture = FixtureProvider(settings.fixture_path)
     questions = QuestionService(db, preferences, kimi, deepseek)
-    events = EventService(db, preferences, questions)
+    events = EventService(
+        db,
+        preferences,
+        questions,
+        half_life_ms=settings.posterior_half_life_days * 86_400_000,
+    )
     history = HistorySyncService(
         db, bili, events, preferences, questions, enabled=settings.experimental_bili_enabled
     )
@@ -178,12 +183,10 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     return application
 
 
-app = create_app()
-
-
 def run() -> None:
-    settings = app.state.services.settings
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
+    application = create_app()
+    settings = application.state.services.settings
+    uvicorn.run(application, host=settings.host, port=settings.port, log_level="info")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,28 @@
+type KnownOr<T extends string> = T | (string & {})
+
 export type AppRoute = 'feed' | 'instructions' | 'preferences' | 'insights' | 'settings'
-export type FeedMode = 'shadow' | 'interleave' | 'rerank' | string
+export type FeedMode = KnownOr<'shadow' | 'interleave' | 'rerank'>
+export type VerifiedInteractionType = 'LIKE' | 'COMMENT' | 'FOLLOW' | 'COIN' | 'FAVORITE' | 'TRIPLE' | 'VOTE'
+
+export interface FeedFilterStatus {
+  state: KnownOr<'applied' | 'not_applied' | 'all_filtered' | 'shadow_observed_only'>
+  removed: number
+  remaining?: number
+  activeCount?: number
+  matched?: number
+  reordered?: boolean
+  policyAdjusted?: boolean
+  displayed?: number
+  backfilled?: number
+  shortfall?: number
+  persistentCount?: number
+  nextRunCount?: number
+  semanticState?: KnownOr<'available' | 'partial' | 'unavailable' | 'not_required'>
+  reasons: string[]
+}
 
 export interface ProviderStatus {
-  state: 'healthy' | 'paused' | 'disabled' | 'cache' | string
+  state: KnownOr<'healthy' | 'paused' | 'disabled' | 'cache'>
   label?: string
   reason?: string
   pausedUntil?: string
@@ -28,6 +48,7 @@ export interface FeedCandidate {
   officialPosition?: number
   modelPosition?: number
   score?: number
+  activeInteractions: VerifiedInteractionType[]
 }
 
 export interface FeedRun {
@@ -38,6 +59,7 @@ export interface FeedRun {
   createdAt: string
   candidates: FeedCandidate[]
   provider: ProviderStatus
+  filterStatus?: FeedFilterStatus
   fixture?: boolean
 }
 
@@ -75,13 +97,13 @@ export interface Preference {
   id: string
   label: string
   direction: 'positive' | 'negative'
-  lifecycle: 'long_term' | 'temporary' | string
+  lifecycle: KnownOr<'long_term' | 'temporary'>
   weight: number
   alpha: number
   beta: number
   confidence: number
   evidenceCount: number
-  status: 'active' | 'weak' | 'sleeping' | 'inactive' | string
+  status: KnownOr<'active' | 'weak' | 'sleeping' | 'inactive'>
   source: string
   updatedAt: string
   effect?: string
@@ -118,14 +140,14 @@ export interface Metrics {
   winProbability?: number
   bounceRate?: number
   coverageDelta?: number
-  phase: 'shadow' | 'interleave' | 'rerank' | string
+  phase: KnownOr<'shadow' | 'interleave' | 'rerank'>
   phaseLabel?: string
   daily: Array<{ date: string; reward: number; impressions: number; watches: number }>
   reasons: Array<{ label: string; value: number }>
 }
 
 export interface SystemHealth {
-  overall: 'healthy' | 'degraded' | 'offline' | string
+  overall: KnownOr<'healthy' | 'degraded' | 'offline'>
   version?: string
   provider: ProviderStatus
   database?: { state: string; detail?: string; lastBackupAt?: string }

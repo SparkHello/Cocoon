@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   Activity,
   ArrowLeft,
+  BadgeCheck,
   BarChart3,
   BookOpen,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronRight,
   CircleAlert,
   Clock3,
+  Coins,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,6 +24,7 @@ import {
   Lightbulb,
   LoaderCircle,
   MessageCircleQuestion,
+  MessageCircle,
   MoreHorizontal,
   Play,
   Plus,
@@ -33,20 +37,24 @@ import {
   SlidersHorizontal,
   Sparkles,
   ThumbsDown,
+  ThumbsUp,
   TrendingUp,
   Undo2,
   UserRound,
+  UserPlus,
+  Vote,
   WifiOff,
   X,
   Zap,
 } from 'lucide-react'
 import { api, fixtureMode, setFixtureMode } from './api'
-import { enqueueEvent } from './eventQueue'
+import { enqueueEvent, flushEvents, overlayPendingInteractions, type EventSyncResult } from './eventQueue'
 import { armWatchEstimate, disarmWatchEstimate } from './watchEstimate'
 import type {
   AnomalyQuestion,
   AppRoute,
   FeedCandidate,
+  FeedFilterStatus,
   FeedRun,
   Metrics,
   ParsedInstruction,
@@ -54,6 +62,7 @@ import type {
   PreferenceCollection,
   RollbackPreview,
   SystemHealth,
+  VerifiedInteractionType,
 } from './types'
 
 const routes: Array<{ id: AppRoute; label: string; short: string; icon: typeof Home }> = [
@@ -88,6 +97,28 @@ const formatTime = (iso?: string) => {
 }
 const pct = (value = 0, digits = 0) => `${(value * 100).toFixed(digits)}%`
 const humanError = (error: unknown) => error instanceof Error ? error.message : '操作没有完成，请稍后重试'
+
+const interactionOptions: Array<{
+  type: VerifiedInteractionType
+  label: string
+  detail: string
+  icon: typeof Heart
+}> = [
+  { type: 'LIKE', label: '点赞', detail: '已在 B 站点赞', icon: ThumbsUp },
+  { type: 'COIN', label: '投币', detail: '已在 B 站投币', icon: Coins },
+  { type: 'FAVORITE', label: '收藏', detail: '已收藏这条', icon: Bookmark },
+  { type: 'TRIPLE', label: '三连', detail: '点赞、投币与收藏', icon: Zap },
+  { type: 'COMMENT', label: '评论', detail: '只记是否发生', icon: MessageCircle },
+  { type: 'FOLLOW', label: '关注', detail: '已关注该 UP', icon: UserPlus },
+  { type: 'VOTE', label: '投票', detail: '已参与相关投票', icon: Vote },
+]
+
+const interactionLabel = (type: VerifiedInteractionType) => interactionOptions.find((option) => option.type === type)?.label || type
+const modeLabel = (mode?: string) => mode === 'mine' || mode === 'rerank'
+  ? '智能重排'
+  : mode === 'interleaving' || mode === 'interleave'
+    ? '对比实验'
+    : '原序观察'
 
 function routeFromHash(): AppRoute {
   const value = window.location.hash.replace(/^#\/?/, '') as AppRoute
@@ -145,7 +176,7 @@ function App() {
         {route === 'feed' && <FeedPage notify={notify} />}
         {route === 'instructions' && <InstructionsPage notify={notify} />}
         {route === 'preferences' && <PreferencesPage notify={notify} />}
-        {route === 'insights' && <InsightsPage />}
+        {route === 'insights' && <InsightsPage notify={notify} />}
         {route === 'settings' && <SettingsPage health={health} setHealth={setHealth} notify={notify} />}
       </main>
 
@@ -206,14 +237,29 @@ function PageHeader({ route, health }: { route: AppRoute; health: SystemHealth |
 function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
   const [run, setRun] = useState<FeedRun | null>(null)
   const [loading, setLoading] = useState(true)
-  const mode = 'auto'
+  const [mode, setMode] = useState('auto')
   const [question, setQuestion] = useState<AnomalyQuestion | null>(null)
   const [page, setPage] = useState(1)
+  const [showImport, setShowImport] = useState(false)
+  const [importText, setImportText] = useState('')
+  const pendingTimers = useRef<number[]>([])
 
   const load = useCallback(async (append = false) => {
+    pendingTimers.current.forEach(clearTimeout)
+    pendingTimers.current = []
     setLoading(true)
     try {
       const next = await api.createFeedRun(mode)
+      const activeByBvid = next.fixture
+        ? Object.fromEntries(next.candidates.map((candidate) => [candidate.bvid, candidate.activeInteractions]))
+        : await api.getCurrentInteractions(next.candidates.map((candidate) => candidate.bvid))
+      next.candidates = next.candidates.map((candidate) => ({
+        ...candidate,
+        activeInteractions: overlayPendingInteractions(
+          candidate.bvid,
+          activeByBvid[candidate.bvid] || [],
+        ),
+      }))
       setRun((current) => append && current ? {
         ...next,
         candidates: [
@@ -227,7 +273,7 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
       if (append) setPage((value) => value + 1)
       else setPage(1)
       for (const delay of [2_500, 14_000]) {
-        window.setTimeout(() => {
+        pendingTimers.current.push(window.setTimeout(() => {
           void api.getRunCandidateDetails(next.runId).then((details) => {
             if (!details.length) return
             const byId = new Map(details.map((candidate) => [candidate.impressionId, candidate]))
@@ -235,21 +281,28 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
               ...current,
               candidates: current.candidates.map((candidate) => {
                 const detail = byId.get(candidate.impressionId)
-                return detail ? { ...detail, position: candidate.position } : candidate
+                return detail ? {
+                  ...detail,
+                  position: candidate.position,
+                  activeInteractions: candidate.activeInteractions,
+                } : candidate
               }),
             } : current)
           }).catch(() => undefined)
-        }, delay)
+        }, delay))
       }
     } catch (error) {
       notify(humanError(error), 'error')
     } finally {
       setLoading(false)
     }
-  }, [mode, notify, page])
+  }, [mode, notify])
 
-  useEffect(() => { void load(false) }, [mode]) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { void api.getQuestion().then((value) => setQuestion(normalizeQuestion(value))).catch(() => undefined) }, [])
+  useEffect(() => {
+    void load(false)
+    return () => { pendingTimers.current.forEach(clearTimeout) }
+  }, [mode]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void api.getQuestion().then(setQuestion).catch(() => undefined) }, [])
 
   return (
     <div className="page-stack">
@@ -261,6 +314,8 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
         <div className="soft-banner"><Info size={18} /><span>后端暂未连接，当前用演示候选展示完整体验。写操作不会伪装成已保存。</span></div>
       ) : null}
 
+      {run && <FeedFilterSummary status={run.filterStatus} mode={run.mode} candidateCount={run.candidates.length} />}
+
       {question && <QuestionCard question={question} onDone={() => setQuestion(null)} notify={notify} />}
 
       <section className="feed-toolbar" aria-label="推荐流控制">
@@ -269,16 +324,38 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
           <p>{run ? `${run.candidates.length} 条候选 · ${run.algorithmVersion}` : '正在准备候选'}</p>
         </div>
         <div className="toolbar-actions">
-          <div className="segmented" aria-label="当前发布阶段">
-            <button className="active" disabled>
-              {run?.mode === 'mine' ? '智能重排' : run?.mode === 'interleaving' ? '对比实验' : '原序观察'}
-            </button>
+          <div className="segmented" aria-label="排序模式">
+            {([['auto', '自动'], ['shadow', '原序'], ['interleave', '对比'], ['rerank', '重排']] as const).map(([value, label]) => (
+              <button key={value} className={cn(mode === value && 'active')} onClick={() => { setMode(value); void load(false) }} disabled={loading}>{label}</button>
+            ))}
           </div>
+          <button className="icon-button" onClick={() => setShowImport((value) => !value)} title="批量导入候选"><Import size={18} /></button>
           <button className="icon-button" onClick={() => void load(false)} title="换一批" disabled={loading}>
             <RefreshCw size={18} className={loading ? 'spin' : ''} />
           </button>
         </div>
       </section>
+
+      {showImport && (
+        <div className="soft-banner" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.5rem' }}>
+          <textarea
+            value={importText}
+            onChange={(event) => setImportText(event.target.value)}
+            placeholder={'粘贴 BVID 或视频链接，每行一条\nBV1xx411c7mD\nhttps://www.bilibili.com/video/BV...'}
+            rows={3}
+            style={{ width: '100%', resize: 'vertical', borderRadius: '0.5rem', padding: '0.5rem', border: '1px solid var(--border)', background: 'var(--card)', color: 'inherit', fontFamily: 'inherit', fontSize: '0.85rem' }}
+          />
+          <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
+            <button className="ghost-button" onClick={() => { setShowImport(false); setImportText('') }}>取消</button>
+            <button className="primary-button" disabled={!importText.trim()} onClick={() => {
+              void api.importCandidates(importText.trim()).then((result) => {
+                notify(result.message, result.imported > 0 ? 'success' : 'info')
+                if (result.imported > 0) { setImportText(''); setShowImport(false); void load(false) }
+              }).catch((error) => notify(humanError(error), 'error'))
+            }}>导入</button>
+          </div>
+        </div>
+      )}
 
       {loading && !run ? <VideoGridSkeleton /> : run?.candidates.length ? (
         <div className="video-grid">
@@ -298,24 +375,6 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
   )
 }
 
-function normalizeQuestion(value: unknown): AnomalyQuestion | null {
-  if (!value) return null
-  const wrapper = value as Record<string, unknown>
-  const raw = (wrapper.question && typeof wrapper.question === 'object' ? wrapper.question : wrapper) as Record<string, unknown>
-  if (!raw.id) return null
-  return {
-    id: String(raw.id),
-    text: String(raw.text ?? raw.question ?? '这次选择有什么特别之处？'),
-    context: raw.context ? String(raw.context) : undefined,
-    scope: String(raw.scope ?? raw.scope_key ?? 'general'),
-    createdAt: String(raw.created_at ?? new Date().toISOString()),
-    options: Array.isArray(raw.options) ? raw.options.map((value, index) => {
-      const option = typeof value === 'string' ? { label: value } : value as Record<string, unknown>
-      return { id: String(option.id ?? index), label: String(option.label ?? option.text ?? value), detail: option.detail ? String(option.detail) : undefined }
-    }) : [],
-  }
-}
-
 function CircuitBanner({ provider }: { provider: FeedRun['provider'] }) {
   return (
     <div className="circuit-banner">
@@ -326,6 +385,45 @@ function CircuitBanner({ provider }: { provider: FeedRun['provider'] }) {
       </div>
       <span>{provider.riskCount7d ?? 0}/3 次</span>
     </div>
+  )
+}
+
+function FeedFilterSummary({ status, mode, candidateCount }: { status?: FeedFilterStatus; mode: string; candidateCount: number }) {
+  const state = status?.state || 'not_applied'
+  const applied = state === 'applied'
+  const observing = state === 'shadow_observed_only'
+  const allFiltered = state === 'all_filtered'
+  const semanticDegraded = status?.semanticState === 'unavailable' || status?.semanticState === 'partial'
+  const changed = status?.policyAdjusted ?? applied
+  const title = semanticDegraded
+    ? allFiltered ? '语义硬筛选暂未完成，候选未被放行' : '部分语义规则暂未完成'
+    : applied
+    ? changed ? '首页内容已参与筛选' : '首页规则已检查，本轮无需调整'
+    : observing
+      ? '首页筛选尚在观察'
+      : allFiltered
+        ? '本轮候选被规则全部拦下'
+        : '首页筛选已开启'
+  const detail = semanticDegraded
+    ? `${status?.semanticState === 'unavailable' ? '语义分类当前不可用' : '语义分类只完成了一部分'}；可确定的标签、UP、分区和时长规则仍已执行${allFiltered ? '，未完成硬排除判断的候选按安全策略暂不展示' : ''}。`
+    : applied
+    ? changed
+      ? `移除 ${status?.removed ?? 0} 条，${status?.matched ?? 0} 次命中明确偏好${status?.reordered ? '，并已调整顺序' : ''}；最终展示 ${status?.displayed ?? status?.remaining ?? candidateCount} 条${status?.backfilled ? `，从后续候选补足 ${status.backfilled} 条` : ''}。`
+      : `${status?.activeCount ?? 0} 条明确规则已检查本轮首页候选，没有内容命中，顺序保持不变。`
+    : observing
+      ? `本轮识别到 ${status?.removed ?? 0} 条可过滤候选，但当前阶段没有改变原首页顺序。`
+      : allFiltered
+        ? `为避免用一条过强的规则让首页变空，请在偏好治理中调整或撤销硬筛选${status?.shortfall ? `；当前少 ${status.shortfall} 条` : ''}。`
+        : '当前没有达到高置信阈值的硬筛选规则，软偏好仍会参与排序。'
+  return (
+    <section className={cn('filter-summary', applied && !semanticDegraded && 'applied', observing && 'observing', allFiltered && 'blocked', semanticDegraded && 'degraded')} aria-label="首页筛选状态">
+      <span className="filter-summary-icon">{semanticDegraded || allFiltered ? <CircleAlert size={20} /> : applied ? <BadgeCheck size={20} /> : <SlidersHorizontal size={20} />}</span>
+      <div className="filter-summary-copy">
+        <div><strong>{title}</strong>{status?.activeCount !== undefined && <span>{status.activeCount} 条生效规则</span>}</div>
+        <p>{detail}</p>
+        {!!status?.reasons.length && <div className="filter-reasons">{status.reasons.slice(0, 3).map((reason) => <span key={reason}>{reason}</span>)}</div>}
+      </div>
+    </section>
   )
 }
 
@@ -391,6 +489,11 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
   const [watchReport, setWatchReport] = useState<string | null>(null)
   const [autoEstimate, setAutoEstimate] = useState<number | null>(null)
   const [imgFailed, setImgFailed] = useState(false)
+  const [interactionOpen, setInteractionOpen] = useState(false)
+  const [confirmedInteractions, setConfirmedInteractions] = useState<VerifiedInteractionType[]>(candidate.activeInteractions)
+  const [draftInteractions, setDraftInteractions] = useState<VerifiedInteractionType[]>(candidate.activeInteractions)
+  const [interactionNote, setInteractionNote] = useState('')
+  const pendingInteractionEvents = useRef(new Map<string, { type: VerifiedInteractionType; delta: 1 | -1 }>())
   const colorClass = `thumb-tone-${(candidate.position % 6) + 1}`
 
   useEffect(() => {
@@ -404,9 +507,48 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
     return () => window.removeEventListener('cocoon:watch-estimated', onEstimated)
   }, [candidate.impressionId, notify])
 
+  useEffect(() => {
+    setConfirmedInteractions(candidate.activeInteractions)
+    setDraftInteractions(candidate.activeInteractions)
+  }, [candidate.bvid, candidate.activeInteractions.join('|')])
+
+  useEffect(() => {
+    const onSyncResult = (event: Event) => {
+      const detail = (event as CustomEvent<EventSyncResult>).detail
+      if (!detail?.attemptedIds?.length) return
+      const errors = new Map(detail.errors.map((item) => [item.event_id, item]))
+      const rejected: Array<{ type: VerifiedInteractionType; delta: 1 | -1 }> = []
+      for (const id of detail.attemptedIds) {
+        const pending = pendingInteractionEvents.current.get(id)
+        if (!pending) continue
+        const error = errors.get(id)
+        if (error?.retryable !== false && error) continue
+        pendingInteractionEvents.current.delete(id)
+        if (error?.retryable === false) rejected.push(pending)
+      }
+      if (!rejected.length) return
+      const rollback = (current: VerifiedInteractionType[]) => {
+        const next = new Set(current)
+        rejected.forEach(({ type, delta }) => delta === 1 ? next.delete(type) : next.add(type))
+        return [...next]
+      }
+      setConfirmedInteractions(rollback)
+      setDraftInteractions(rollback)
+      notify(`有 ${rejected.length} 条互动记录未通过校验，界面已回滚`, 'error')
+    }
+    window.addEventListener('cocoon:event-sync-result', onSyncResult)
+    return () => window.removeEventListener('cocoon:event-sync-result', onSyncResult)
+  }, [notify])
+
   const recordFeedback = (type: 'LIKE' | 'LESS' | 'DISLIKE', label: string) => {
     setFeedback(type)
-    if (!fixture) enqueueEvent(candidate.impressionId, type, { run_id: runId, bvid: candidate.bvid, position: candidate.position })
+    if (!fixture) enqueueEvent(candidate.impressionId, type, {
+      run_id: runId,
+      bvid: candidate.bvid,
+      position: candidate.position,
+      source: 'local_ui',
+      signal_kind: 'recommendation_feedback',
+    })
     notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，这会作为${type === 'LIKE' ? '较强正向' : '负向'}证据`, fixture ? 'info' : 'success')
   }
 
@@ -441,6 +583,70 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
     notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，已计入满意度信号`, fixture ? 'info' : 'success')
   }
 
+  const openInteractionRecorder = () => {
+    setDraftInteractions(confirmedInteractions)
+    setInteractionOpen(true)
+  }
+
+  const toggleInteraction = (type: VerifiedInteractionType) => {
+    setDraftInteractions((current) => {
+      const next = new Set(current)
+      if (next.has(type)) {
+        next.delete(type)
+      } else {
+        // “三连”已经包含点赞、投币和收藏，避免同一事实被重复计权。
+        if (type === 'TRIPLE') {
+          next.delete('LIKE')
+          next.delete('COIN')
+          next.delete('FAVORITE')
+        } else if (type === 'LIKE' || type === 'COIN' || type === 'FAVORITE') {
+          next.delete('TRIPLE')
+        }
+        next.add(type)
+      }
+      return [...next]
+    })
+  }
+
+  const confirmInteractions = () => {
+    const added = draftInteractions.filter((type) => !confirmedInteractions.includes(type))
+    const removed = confirmedInteractions.filter((type) => !draftInteractions.includes(type))
+    if (!added.length && !removed.length) {
+      setInteractionOpen(false)
+      return
+    }
+    const record = (type: VerifiedInteractionType, delta: 1 | -1) => {
+      const target = type === 'FOLLOW' ? `up:${candidate.upMid || candidate.upName}` : `video:${candidate.bvid}`
+      if (!fixture) {
+        const id = enqueueEvent(candidate.impressionId, type, {
+        delta,
+        verified: true,
+        verification: 'user_confirmed',
+        source: 'bilibili',
+        target,
+        dedupe_key: `bilibili:${target}:${type.toLowerCase()}`,
+        run_id: runId,
+        bvid: candidate.bvid,
+        up_mid: candidate.upMid,
+        position: candidate.position,
+        recorded_via: 'cocoon_card',
+        ...(type === 'VOTE' && interactionNote.trim() ? { interaction_note: interactionNote.trim().slice(0, 120) } : {}),
+        })
+        if (id) pendingInteractionEvents.current.set(id, { type, delta })
+      }
+    }
+    added.forEach((type) => record(type, 1))
+    removed.forEach((type) => record(type, -1))
+    if (!fixture) void flushEvents()
+    setConfirmedInteractions(draftInteractions)
+    setInteractionOpen(false)
+    const summary = [
+      added.length ? `记录 ${added.map(interactionLabel).join('、')}` : '',
+      removed.length ? `撤销 ${removed.map(interactionLabel).join('、')}` : '',
+    ].filter(Boolean).join('；')
+    notify(fixture ? `演示：已${summary}，不会写入真实偏好` : `已${summary}，仅作为你确认的互动事实`, fixture ? 'info' : 'success')
+  }
+
   return (
     <article className="video-card" ref={ref as React.RefObject<HTMLElement>} data-impression-id={candidate.impressionId}>
       <a
@@ -459,8 +665,8 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
       </a>
       <div className="video-body">
         <div className="source-row">
-          <span className={cn('source-chip', candidate.source === '探索位' && 'explore')}><Sparkles size={12} />{candidate.source}</span>
-          <span className="position">#{candidate.position}</span>
+          <span className={cn('source-chip', candidate.source === '探索位' && 'explore', candidate.source === '首页筛选' && 'filtered')}><Sparkles size={12} />{candidate.source}</span>
+          <span className="position">{candidate.officialPosition && candidate.officialPosition !== candidate.position ? `首页 #${candidate.officialPosition} → #${candidate.position}` : `#${candidate.position}`}</span>
         </div>
         <a className="video-title" href={candidate.url} target="_blank" rel="noreferrer" onClick={recordClick}>
           {candidate.title}
@@ -468,10 +674,41 @@ function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandi
         <div className="up-row"><UserRound size={14} /><span>{candidate.upName}</span>{candidate.category && <><span className="dot-separator">·</span><span>{candidate.category}</span></>}</div>
         <div className="reason"><Lightbulb size={14} /><span>{candidate.reason}</span></div>
         <div className="card-actions" aria-label="本地反馈">
-          <button disabled={feedback === 'LIKE'} className={feedback === 'LIKE' ? 'selected' : ''} onClick={() => recordFeedback('LIKE', '已记住你喜欢这条')}><Heart size={16} fill={feedback === 'LIKE' ? 'currentColor' : 'none'} />喜欢</button>
+          <button disabled={feedback === 'LIKE'} className={feedback === 'LIKE' ? 'selected' : ''} onClick={() => recordFeedback('LIKE', '已记住你想多看此类')}><Heart size={16} fill={feedback === 'LIKE' ? 'currentColor' : 'none'} />多推此类</button>
           <button disabled={feedback === 'LESS'} className={feedback === 'LESS' ? 'selected' : ''} onClick={() => recordFeedback('LESS', '会少推荐一些相似内容')}><EyeOff size={16} />少推</button>
           <button disabled={feedback === 'DISLIKE'} className={feedback === 'DISLIKE' ? 'selected danger' : ''} onClick={() => recordFeedback('DISLIKE', '已标记不感兴趣')}><ThumbsDown size={16} />不感兴趣</button>
+          <button className={cn(confirmedInteractions.length > 0 && 'selected verified')} onClick={openInteractionRecorder}><BadgeCheck size={16} />{confirmedInteractions.length ? `已互动 ${confirmedInteractions.length}` : '已互动'}</button>
         </div>
+        {confirmedInteractions.length > 0 && !interactionOpen && (
+          <button className="confirmed-interactions" onClick={openInteractionRecorder} aria-label="修改或撤销已确认的互动">
+            <BadgeCheck size={14} />
+            <span>已确认发生：{confirmedInteractions.map(interactionLabel).join('、')}</span>
+            <em>修改 / 撤销</em>
+          </button>
+        )}
+        {interactionOpen && (
+          <div className="interaction-recorder" aria-label="记录已发生的 B 站互动">
+            <div className="interaction-heading">
+              <div><strong>哪些互动已经发生？</strong><span>仅记录你确认的事实，不会替你向 B 站操作</span></div>
+              <button className="close-button" onClick={() => setInteractionOpen(false)} aria-label="关闭互动记录"><X size={15} /></button>
+            </div>
+            <div className="interaction-options">
+              {interactionOptions.map((option) => {
+                const Icon = option.icon
+                const selected = draftInteractions.includes(option.type)
+                return <button type="button" key={option.type} className={selected ? 'selected' : ''} aria-pressed={selected} title={option.detail} onClick={() => toggleInteraction(option.type)}><Icon size={15} />{option.label}<Check size={13} className="interaction-check" /></button>
+              })}
+            </div>
+            {draftInteractions.includes('VOTE') && <input className="interaction-note" value={interactionNote} maxLength={120} onChange={(event) => setInteractionNote(event.target.value)} placeholder="可选：投票主题或选项（不填也可以）" aria-label="投票说明" />}
+            <div className="interaction-footer">
+              <span><ShieldCheck size={14} />评论只记“已发生”，不读取内容</span>
+              <div>
+                <button className="text-button" onClick={() => { setDraftInteractions(confirmedInteractions); setInteractionOpen(false) }}>取消</button>
+                <button className="primary-small" disabled={draftInteractions.length === 0 && confirmedInteractions.length === 0} onClick={confirmInteractions}><BadgeCheck size={14} />{draftInteractions.length ? '确认已发生' : confirmedInteractions.length ? '确认撤销记录' : '选择后确认'}</button>
+              </div>
+            </div>
+          </div>
+        )}
         {clicked && candidate.duration > 0 && (
           <div className="card-actions watch-report" aria-label="观看自报">
             <span className="watch-report-label">
@@ -751,8 +988,9 @@ function PreferenceSkeleton() {
   return <div className="preference-list">{Array.from({ length: 3 }).map((_, i) => <div className="preference-card skeleton-pref" key={i}><div className="skeleton line wide" /><div className="skeleton line" /></div>)}</div>
 }
 
-function InsightsPage() {
+function InsightsPage({ notify }: { notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
   const [metrics, setMetrics] = useState<Metrics | null>(null)
+  const [phaseBusy, setPhaseBusy] = useState(false)
   useEffect(() => { void api.getMetrics().then(setMetrics) }, [])
   if (!metrics) return <div className="page-stack"><InsightsSkeleton /></div>
   const maxImpressions = Math.max(...metrics.daily.map((day) => day.impressions), 1)
@@ -787,6 +1025,24 @@ function InsightsPage() {
           <PhaseStep number="02" title="同候选对比实验" active={metrics.phase === 'interleave'} complete={metrics.phase === 'rerank'} detail="至少 14 个活跃日与 200 个有效归因" />
           <PhaseStep number="03" title="默认智能重排" active={metrics.phase === 'rerank'} complete={rerankReady} detail={`提升 ${pct(metrics.relativeLift)} · 胜出概率 ${pct(metrics.winProbability)} · 覆盖变化 ${pct(metrics.coverageDelta)}`} />
         </div>
+        {metrics.phase !== 'rerank' && (
+          <div style={{ marginTop: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            <button className="ghost-button" disabled={phaseBusy} onClick={() => {
+              setPhaseBusy(true)
+              void api.setPhaseOverride('mine').then((result) => {
+                notify(`已手动切换到${result.effective_phase === 'mine' ? '智能重排' : result.effective_phase}模式`, 'success')
+                void api.getMetrics().then(setMetrics)
+              }).catch((error) => notify(humanError(error), 'error')).finally(() => setPhaseBusy(false))
+            }}>数据还不够，但我想先试试智能重排</button>
+            <button className="ghost-button" disabled={phaseBusy} onClick={() => {
+              setPhaseBusy(true)
+              void api.setPhaseOverride(null).then(() => {
+                notify('已恢复自动阶段判定', 'info')
+                void api.getMetrics().then(setMetrics)
+              }).catch((error) => notify(humanError(error), 'error')).finally(() => setPhaseBusy(false))
+            }}>恢复自动</button>
+          </div>
+        )}
       </section>
     </div>
   )
@@ -868,7 +1124,7 @@ function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | nu
   return (
     <div className="page-stack settings-grid">
       <section className="panel system-card wide">
-        <div className="section-title"><div><h2>系统健康</h2><p>所有核心事实与凭据都留在这台 Windows 电脑上。</p></div><button className="icon-button" onClick={() => void refreshHealth()}><RefreshCw size={17} /></button></div>
+        <div className="section-title"><div><h2>系统健康</h2><p>所有核心事实与凭据都留在这台电脑上。</p></div><button className="icon-button" onClick={() => void refreshHealth()}><RefreshCw size={17} /></button></div>
         <div className="health-grid">
           <HealthItem icon={<Activity />} label="本地 API" state={health?.overall || 'offline'} detail={health?.version || '等待连接'} />
           <HealthItem icon={<ShieldCheck />} label="候选采集" state={providerState} detail={providerState === 'paused' ? `暂停至 ${formatTime(health?.provider?.pausedUntil)}` : `${health?.provider?.riskCount7d ?? 0}/3 次风险响应`} />
@@ -903,7 +1159,7 @@ function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | nu
 
       <section className="panel storage-card wide">
         <div className="section-title"><div><h2>存储与备份</h2><p>每天上海时间 03:30 做完整性校验后原子备份。</p></div><History size={20} /></div>
-        <div className="storage-row"><div><span>备份位置</span><strong>{health?.backupPath || 'D:\\CocoonBackups'}</strong></div><div><span>保留策略</span><strong>30 份日备份 · 12 份月备份</strong></div><div><span>待归因点击</span><strong>{health?.pendingAttribution ?? 0} 条</strong></div></div>
+        <div className="storage-row"><div><span>备份位置</span><strong>{health?.backupPath || '（未配置）'}</strong></div><div><span>保留策略</span><strong>30 份日备份 · 12 份月备份</strong></div><div><span>待归因点击</span><strong>{health?.pendingAttribution ?? 0} 条</strong></div></div>
       </section>
     </div>
   )

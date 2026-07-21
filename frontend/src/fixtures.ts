@@ -26,31 +26,42 @@ const videos = [
   ['BV1dance2', '和 100 位陌生人在江边跳一支日落舞', '欣小萌有点污', 331, '舞蹈', ['编舞', '日落'], '基础推荐中的新分区探索'],
 ] as const
 
-export const fixtureFeed = (mode: string = 'shadow'): FeedRun => ({
-  runId: `fixture-run-${Date.now()}`,
-  mode,
-  algorithmVersion: 'cocoon-v0.1-shadow',
-  randomSeed: 72491,
-  createdAt: new Date().toISOString(),
-  fixture: true,
-  provider: { state: 'healthy', label: '演示数据', source: 'fixture' },
-  candidates: videos.map(([bvid, title, upName, duration, category, tags, reason], index) => ({
-    impressionId: `fixture-${Date.now()}-${index}`,
-    bvid,
-    title,
-    upName,
-    duration,
-    category,
-    tags: [...tags],
-    reason,
-    source: index === 4 || index === 11 ? '探索位' : '首页原序',
-    position: index + 1,
-    officialPosition: index + 1,
-    modelPosition: index % 3 === 0 ? Math.max(1, index - 1) : index + 1,
-    score: 0.82 - index * 0.025,
-    url: `https://www.bilibili.com/video/${bvid}`,
-  })),
-})
+export const fixtureFeed = (mode: string = 'shadow'): FeedRun => {
+  const actualMode = mode === 'auto' || mode === 'rerank' ? 'mine' : mode === 'interleave' ? 'interleaving' : mode
+  return {
+    runId: `fixture-run-${Date.now()}`,
+    mode: actualMode,
+    algorithmVersion: 'cocoon-v0.2-personalized',
+    randomSeed: 72491,
+    createdAt: new Date().toISOString(),
+    fixture: true,
+    provider: { state: 'healthy', label: '演示数据', source: 'fixture' },
+    filterStatus: { state: 'applied', removed: 2, remaining: 12, activeCount: 2, matched: 5, reordered: true, policyAdjusted: true, displayed: 12, backfilled: 2, shortfall: 0, reasons: ['过滤“高强度工业 MC”', '优先“低刺激慢生活”3 条'] },
+    candidates: videos.map(([bvid, title, upName, duration, category, tags, reason], index) => ({
+      impressionId: `fixture-${Date.now()}-${index}`,
+      bvid,
+      title,
+      upName,
+      duration,
+      category,
+      tags: [...tags],
+      reason,
+      source: (index === 4 || index === 11) && actualMode !== 'shadow'
+        ? '探索位'
+        : actualMode === 'shadow'
+          ? index % 4 === 0 ? '首页筛选' : '首页原序'
+          : actualMode === 'interleaving' && index % 2 === 0
+            ? '首页原序'
+          : 'Cocoon 重排',
+      position: index + 1,
+      officialPosition: index % 4 === 0 ? index + 3 : index + 1,
+      modelPosition: index + 1,
+      score: 0.82 - index * 0.025,
+      url: `https://www.bilibili.com/video/${bvid}`,
+      activeInteractions: index === 0 ? ['LIKE', 'COIN'] : index === 1 ? ['FOLLOW'] : [],
+    })),
+  }
+}
 
 export const fixtureParse = (text: string): ParsedInstruction => {
   const nextOnly = /今天|这次|下一次|现在/.test(text)

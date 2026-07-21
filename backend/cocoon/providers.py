@@ -7,7 +7,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping
 
 import httpx
 
@@ -44,13 +44,6 @@ def sign_wbi(
         (query + mixin_key(img_key + sub_key)).encode(), usedforsecurity=False
     ).hexdigest()
     return filtered
-
-
-class CandidateProvider(Protocol):
-    name: str
-
-    async def collect(self, *, pages: int = 2, page_size: int = 12, manual_probe: bool = False) -> list[dict[str, Any]]:
-        ...
 
 
 class ProviderError(RuntimeError):
@@ -208,13 +201,6 @@ class BiliReadProvider:
         if self._owns_client:
             await self.client.aclose()
 
-    async def _rate_limit(self) -> None:
-        async with self._request_lock:
-            delay = 1.0 - (time.monotonic() - self._last_request)
-            if delay > 0:
-                await asyncio.sleep(delay)
-            self._last_request = time.monotonic()
-
     async def _keys(self) -> tuple[str, str]:
         if self._wbi_keys and time.monotonic() - self._wbi_keys[2] < 86_400:
             return self._wbi_keys[0], self._wbi_keys[1]
@@ -290,7 +276,9 @@ class BiliReadProvider:
         self, *, pages: int = 2, page_size: int = 12, manual_probe: bool = False
     ) -> list[dict[str, Any]]:
         self.breaker.before_request(manual_probe=manual_probe)
-        pages, page_size = min(2, max(1, pages)), min(12, max(1, page_size))
+        # The feed service may over-fetch up to four conservative pages so hard
+        # filtering can backfill the visible homepage without relaxing a rule.
+        pages, page_size = min(4, max(1, pages)), min(12, max(1, page_size))
         output: list[dict[str, Any]] = []
         ordinary_seen = 0
         for page in range(pages):
@@ -327,7 +315,7 @@ class BiliReadProvider:
             )
             raise ProviderError("recommendation item schema drift", kind="schema")
         self.breaker.reset()
-        return output[:24]
+        return output[: pages * page_size]
 
     async def fetch_detail(self, bvid: str) -> dict[str, Any]:
         self.breaker.before_request()

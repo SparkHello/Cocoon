@@ -15,10 +15,6 @@ def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def now_s() -> int:
-    return int(time.time())
-
-
 def utc_iso(timestamp_ms: int | None = None) -> str:
     timestamp_ms = now_ms() if timestamp_ms is None else timestamp_ms
     return datetime.fromtimestamp(timestamp_ms / 1000, UTC).isoformat()

@@ -9,9 +9,15 @@ from backend.cocoon.config import SHANGHAI
 from backend.cocoon.recommender import (
     Posterior,
     Recommender,
+    apply_hard_filters,
     context_bucket,
     context_shrink,
+    decay_factor,
+    examination_propensity,
+    position_weight_factor,
     preference_matches,
+    prepare_homepage_candidates,
+    quality_prior,
     satisfaction_reward,
     team_draft_interleave,
 )
@@ -60,6 +66,64 @@ def test_semantic_model_only_supplies_condition_match_not_rank_order() -> None:
     assert preference_matches(preference, video) == pytest.approx(0.82)
 
 
+def test_tag_rule_falls_back_to_homepage_title_when_tags_are_missing() -> None:
+    preference = {
+        "id": "pref-title-tag",
+        "scope_type": "tag",
+        "scope_value": "硬核生存",
+        "polarity": "negative",
+        "active": True,
+        "shadow": False,
+        "hard_filter": True,
+        "confidence": 0.95,
+        "weight": 0.8,
+    }
+    candidate = {
+        **_candidate(1),
+        "title": "硬核生存一百天挑战",
+        "tags": [],
+    }
+
+    assert preference_matches(preference, candidate) == pytest.approx(0.45)
+    filtered, status = apply_hard_filters([candidate], [preference])
+    assert filtered == []
+    assert status["state"] == "all_filtered"
+    assert status["removed"] == 1
+
+
+def test_explicit_preference_layer_stably_changes_homepage_without_learning() -> None:
+    candidates = [
+        {**_candidate(0), "title": "普通内容", "tags": []},
+        {**_candidate(1), "title": "轻松建造实况", "tags": []},
+        {**_candidate(2), "title": "另一个普通内容", "tags": ["轻松"]},
+    ]
+    preference = {
+        "id": "pref-next-light",
+        "scope_type": "tag",
+        "scope_value": "轻松",
+        "polarity": "positive",
+        "active": True,
+        "shadow": False,
+        "hard_filter": False,
+        "confidence": 0.95,
+        "weight": 0.7,
+        "lifecycle": "next_run",
+    }
+
+    ordered, status = prepare_homepage_candidates(candidates, [preference])
+
+    # Exact tag first, lower-strength title fallback second, unrelated card last.
+    assert [item["bvid"] for item in ordered] == [
+        candidates[2]["bvid"],
+        candidates[1]["bvid"],
+        candidates[0]["bvid"],
+    ]
+    assert status["state"] == "applied"
+    assert status["next_run_count"] == 1
+    assert status["reordered"] is True
+    assert "首页优先" in ordered[0]["_homepage_reason"]
+
+
 @pytest.mark.parametrize(
     ("hour", "expected"),
     [(0, "00_05"), (4, "00_05"), (5, "05_11"), (11, "11_14"), (14, "14_18"), (18, "18_24"), (23, "18_24")],
@@ -74,6 +138,51 @@ def test_sparse_context_shrinks_toward_global_mean() -> None:
     assert context_shrink(0.9, 0.4, n=120) == pytest.approx(
         0.4 + (120 / 132) * 0.5
     )
+
+
+def test_all_unseen_features_shrink_to_one_global_draw() -> None:
+    first = {**_candidate(0, up_mid=100), "official_position": 0}
+    first["tags"] = []
+    second = {
+        **first,
+        "bvid": "BV1OTHER000",
+        "up_mid": 200,
+        "up_name": "Other UP",
+        "tags": ["new-a", "new-b", "new-c", "new-d", "new-e"],
+    }
+    at = datetime(2026, 7, 15, 20, 0, tzinfo=SHANGHAI)
+
+    scores = Recommender().score([first, second], [], seed=2026, at=at)
+
+    assert scores[0].model_score == pytest.approx(scores[1].model_score)
+    # Extra unknown tags no longer receive a novelty bonus in the main rank;
+    # cold-start discovery is reserved for the explicit exploration slots.
+    assert scores[0].final_score == pytest.approx(scores[1].final_score)
+
+
+def test_quality_prior_is_scale_and_age_normalized_and_strictly_capped() -> None:
+    at = datetime(2026, 7, 15, 20, 0, tzinfo=SHANGHAI)
+    published_recently = int(at.timestamp()) - 2 * 86_400
+    published_long_ago = int(at.timestamp()) - 200 * 86_400
+    medium = {
+        **_candidate(1),
+        "pubdate": published_recently,
+        "stat": {"view": 100_000, "like": 10_000, "coin": 2_000, "favorite": 3_000},
+    }
+    large = {
+        **medium,
+        "stat": {"view": 1_000_000, "like": 100_000, "coin": 20_000, "favorite": 30_000},
+    }
+    old = {**medium, "pubdate": published_long_ago}
+
+    # Equal engagement ratios stay close despite a 10x popularity scale, while
+    # the same scale over a shorter age receives a modest velocity advantage.
+    assert quality_prior(medium, at) == pytest.approx(quality_prior(large, at), abs=0.015)
+    assert quality_prior(medium, at) > quality_prior(old, at)
+
+    [score] = Recommender().score([large], [], seed=9, at=at)
+    assert 0 < score.quality_adjustment <= 0.03
+    assert "低权重质量先验" in score.reason
 
 
 def test_rank_is_reproducible_for_one_run_seed() -> None:
@@ -124,3 +233,32 @@ def test_team_draft_is_deterministic_unique_and_uses_same_snapshot() -> None:
     assert len({video["bvid"] for video, _ in first}) == 8
     assert {video["bvid"] for video, _ in first} == {video["bvid"] for video in official}
     assert {owner for _, owner in first} == {"bili", "mine"}
+
+
+def test_decay_factor_halves_at_half_life_and_handles_edges() -> None:
+    assert decay_factor(0) == 1.0
+    assert decay_factor(-5) == 1.0
+    assert decay_factor(100, half_life_ms=0) == 1.0
+    assert decay_factor(45 * 86_400_000) == pytest.approx(0.5)
+    assert decay_factor(2 * 45 * 86_400_000) == pytest.approx(0.25)
+
+
+def test_examination_propensity_falls_with_position() -> None:
+    assert examination_propensity(None) == 1.0
+    assert examination_propensity(0) == pytest.approx(1.0)
+    assert examination_propensity(1) == pytest.approx(1 / math.log2(3))
+    assert examination_propensity(11) == pytest.approx(1 / math.log2(13))
+    assert examination_propensity(11) < examination_propensity(1) < 1.0
+
+
+def test_position_weight_factor_exempts_explicit_and_bounds_uplift() -> None:
+    for event_type in ("LIKE", "DISLIKE", "LESS"):
+        assert position_weight_factor(event_type, 11) == 1.0
+    assert position_weight_factor("WEAK_NEGATIVE_SETTLED", 0) == pytest.approx(1.0)
+    assert position_weight_factor("WEAK_NEGATIVE_SETTLED", 11) == pytest.approx(
+        1 / math.log2(13)
+    )
+    assert position_weight_factor("WATCH", 0) == pytest.approx(1.0)
+    assert position_weight_factor("WATCH", 1) == pytest.approx(math.log2(3))
+    assert position_weight_factor("WATCH", 11) == pytest.approx(2.0)
+    assert position_weight_factor("WATCH", None) == 1.0

@@ -13,6 +13,7 @@ EVENT_TYPES = {
     "CREATED",
     "CONFIRMED",
     "EVIDENCE_ADDED",
+    "EVIDENCE_SET",
     "WEIGHT_CHANGED",
     "DEACTIVATED",
     "REACTIVATED",
@@ -93,6 +94,9 @@ def confidence_status(confidence: float) -> str:
 
 def _public_state(state: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(state)
+    # The replay ledger makes append-only evidence state transitions reversible;
+    # it is projection bookkeeping rather than part of the public preference.
+    result.pop("_evidence_state", None)
     result["exceptions"] = json_loads(result.pop("exceptions_json", "[]"), [])
     result["condition"] = result.pop("condition_text", "")
     result["active"] = bool(result.get("active"))
@@ -106,7 +110,7 @@ class PreferenceService:
     def __init__(self, db: Database):
         self.db = db
 
-    def _append_in_transaction(
+    def append_in_transaction(
         self,
         connection: Any,
         preference_id: str,
@@ -116,7 +120,6 @@ class PreferenceService:
         source: str,
         occurred_at: int | None = None,
         rollback_group: str | None = None,
-        reverts_event_id: str | None = None,
         event_id: str | None = None,
     ) -> str:
         if event_type not in EVENT_TYPES:
@@ -125,7 +128,7 @@ class PreferenceService:
         connection.execute(
             "INSERT INTO preference_events"
             "(id, preference_id, event_type, occurred_at, source, payload_json, "
-            " rollback_group, reverts_event_id) VALUES(?,?,?,?,?,?,?,?)",
+            " rollback_group) VALUES(?,?,?,?,?,?,?)",
             (
                 event_id,
                 preference_id,
@@ -134,7 +137,6 @@ class PreferenceService:
                 source,
                 json_dumps(dict(payload)),
                 rollback_group,
-                reverts_event_id,
             ),
         )
         return event_id
@@ -149,7 +151,7 @@ class PreferenceService:
         occurred_at: int | None = None,
     ) -> str:
         with self.db.transaction() as connection:
-            event_id = self._append_in_transaction(
+            event_id = self.append_in_transaction(
                 connection,
                 preference_id,
                 event_type,
@@ -157,7 +159,7 @@ class PreferenceService:
                 source=source,
                 occurred_at=occurred_at,
             )
-            self._rebuild_in_transaction(connection)
+            self.rebuild_in_transaction(connection)
         return event_id
 
     @staticmethod
@@ -191,6 +193,41 @@ class PreferenceService:
             state["evidence_count"] = float(state.get("evidence_count", 0)) + float(
                 payload.get("evidence_weight", 0)
             )
+        elif event_type == "EVIDENCE_SET":
+            evidence_id = str(payload.get("evidence_id") or "")
+            if not evidence_id:
+                return
+            ledger = state.setdefault("_evidence_state", {})
+            previous = ledger.get(evidence_id, {})
+            alpha_delta = max(0.0, float(payload.get("alpha_delta", 0)))
+            beta_delta = max(0.0, float(payload.get("beta_delta", 0)))
+            evidence_weight = max(0.0, float(payload.get("evidence_weight", 0)))
+            state["alpha"] = max(
+                1e-9,
+                float(state["alpha"])
+                - float(previous.get("alpha_delta", 0))
+                + alpha_delta,
+            )
+            state["beta"] = max(
+                1e-9,
+                float(state["beta"])
+                - float(previous.get("beta_delta", 0))
+                + beta_delta,
+            )
+            state["evidence_count"] = max(
+                0.0,
+                float(state.get("evidence_count", 0))
+                - float(previous.get("evidence_weight", 0))
+                + evidence_weight,
+            )
+            if evidence_weight > 0:
+                ledger[evidence_id] = {
+                    "alpha_delta": alpha_delta,
+                    "beta_delta": beta_delta,
+                    "evidence_weight": evidence_weight,
+                }
+            else:
+                ledger.pop(evidence_id, None)
         elif event_type == "WEIGHT_CHANGED":
             state["weight"] = clamp(float(payload["weight"]))
         elif event_type in {"DEACTIVATED", "SUPERSEDED", "EXPIRED"}:
@@ -212,7 +249,7 @@ class PreferenceService:
             self._apply_event(states, event)
         return states
 
-    def _rebuild_in_transaction(self, connection: Any) -> None:
+    def rebuild_in_transaction(self, connection: Any) -> None:
         rows = [dict(row) for row in connection.execute(
             "SELECT * FROM preference_events ORDER BY occurred_at, seq"
         ).fetchall()]
@@ -243,7 +280,7 @@ class PreferenceService:
 
     def rebuild(self) -> list[dict[str, Any]]:
         with self.db.transaction() as connection:
-            self._rebuild_in_transaction(connection)
+            self.rebuild_in_transaction(connection)
         return self.list()
 
     def list(
@@ -260,6 +297,7 @@ class PreferenceService:
             "CREATED": "创建偏好",
             "CONFIRMED": "用户确认偏好",
             "EVIDENCE_ADDED": "新增行为证据",
+            "EVIDENCE_SET": "同步已验证互动证据",
             "WEIGHT_CHANGED": "调整偏好权重",
             "DEACTIVATED": "停用偏好",
             "REACTIVATED": "重新启用偏好",
@@ -269,7 +307,8 @@ class PreferenceService:
         }
         safe_payload_keys = {
             "alpha_delta", "beta_delta", "evidence_weight", "weight", "target_at",
-            "consumed_by_run", "instruction_id", "evidence_id",
+            "consumed_by_run", "instruction_id", "evidence_id", "signal_type",
+            "signal_event_id", "verified",
         }
         for item in items:
             timeline = self.db.fetch_all(
@@ -342,7 +381,7 @@ class PreferenceService:
                 "created_at": timestamp,
                 "updated_at": timestamp,
             }
-            self._append_in_transaction(
+            self.append_in_transaction(
                 connection,
                 preference_id,
                 "CREATED",
@@ -351,7 +390,7 @@ class PreferenceService:
                 occurred_at=timestamp,
             )
             created.append(preference_id)
-        self._rebuild_in_transaction(connection)
+        self.rebuild_in_transaction(connection)
         return created
 
     def add_evidence(
@@ -373,7 +412,7 @@ class PreferenceService:
                 evidence_id=evidence_id,
             )
             if event_id:
-                self._rebuild_in_transaction(connection)
+                self.rebuild_in_transaction(connection)
         return event_id or "duplicate"
 
     def add_evidence_in_transaction(
@@ -401,7 +440,7 @@ class PreferenceService:
         )
         if claimed.rowcount <= 0:
             return None
-        self._append_in_transaction(
+        self.append_in_transaction(
             connection,
             preference_id,
             "EVIDENCE_ADDED",
@@ -416,19 +455,92 @@ class PreferenceService:
         )
         return event_id
 
+    def set_verified_evidence_in_transaction(
+        self,
+        connection: Any,
+        preference_id: str,
+        *,
+        reward: float,
+        match_strength: float,
+        signal_quality: float,
+        evidence_id: str,
+        signal_type: str,
+        signal_event_id: str,
+    ) -> str:
+        """Append the complete current contribution for one verified signal.
+
+        Unlike ``EVIDENCE_ADDED``, a later event with the same ``evidence_id``
+        replaces the earlier contribution during replay. A zero quality therefore
+        retracts evidence without deleting facts or applying unsafe negative priors.
+        """
+        current_row = connection.execute(
+            "SELECT * FROM preferences_current WHERE id=?", (preference_id,)
+        ).fetchone()
+        if not current_row:
+            raise KeyError(preference_id)
+        current = dict(current_row)
+        support = (
+            clamp(reward)
+            if current["polarity"] == "positive"
+            else 1.0 - clamp(reward)
+        )
+        evidence_weight = max(0.0, match_strength) * max(0.0, signal_quality)
+        return self.append_in_transaction(
+            connection,
+            preference_id,
+            "EVIDENCE_SET",
+            {
+                "alpha_delta": support * evidence_weight,
+                "beta_delta": (1.0 - support) * evidence_weight,
+                "evidence_weight": evidence_weight,
+                "evidence_id": evidence_id,
+                "signal_type": signal_type,
+                "signal_event_id": signal_event_id,
+                "verified": True,
+            },
+            source="verified_behavior",
+        )
+
+    def consume_next_run_in_transaction(
+        self, connection: Any, preference_ids: Sequence[str], run_id: str
+    ) -> list[str]:
+        """Expire still-active one-shot preferences in the caller's transaction.
+
+        Feed creation uses this form so the run rows and the consumption event
+        commit or roll back together.  Re-checking the projection protects other
+        callers that may hold a stale list of preference IDs.
+        """
+        consumed: list[str] = []
+        for preference_id in dict.fromkeys(preference_ids):
+            current = connection.execute(
+                "SELECT active,lifecycle,consume_after_run FROM preferences_current "
+                "WHERE id=?",
+                (preference_id,),
+            ).fetchone()
+            if (
+                not current
+                or not bool(current["active"])
+                or current["lifecycle"] != "next_run"
+                or not bool(current["consume_after_run"])
+            ):
+                continue
+            self.append_in_transaction(
+                connection,
+                preference_id,
+                "EXPIRED",
+                {"consumed_by_run": run_id},
+                source="system",
+            )
+            consumed.append(preference_id)
+        if consumed:
+            self.rebuild_in_transaction(connection)
+        return consumed
+
     def consume_next_run(self, preference_ids: Sequence[str], run_id: str) -> None:
         if not preference_ids:
             return
         with self.db.transaction() as connection:
-            for preference_id in preference_ids:
-                self._append_in_transaction(
-                    connection,
-                    preference_id,
-                    "EXPIRED",
-                    {"consumed_by_run": run_id},
-                    source="system",
-                )
-            self._rebuild_in_transaction(connection)
+            self.consume_next_run_in_transaction(connection, preference_ids, run_id)
 
     def rollback_preview(self, target_at: int) -> dict[str, Any]:
         before = {item["id"]: item for item in self.list()}
@@ -458,7 +570,7 @@ class PreferenceService:
         with self.db.transaction() as connection:
             for change in preview["changes"]:
                 preference_id = change["preference_id"]
-                self._append_in_transaction(
+                self.append_in_transaction(
                     connection,
                     preference_id,
                     "REVERTED",
@@ -466,5 +578,5 @@ class PreferenceService:
                     source="rollback",
                     rollback_group=group,
                 )
-            self._rebuild_in_transaction(connection)
+            self.rebuild_in_transaction(connection)
         return {"rollback_group": group, "changes": preview["changes"], "items": self.list()}

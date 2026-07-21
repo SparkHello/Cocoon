@@ -18,6 +18,12 @@ class EventType(StrEnum):
     SERIOUS_IMPRESSION = "SERIOUS_IMPRESSION"
     CLICK = "CLICK"
     LIKE = "LIKE"
+    COIN = "COIN"
+    FAVORITE = "FAVORITE"
+    COMMENT = "COMMENT"
+    FOLLOW = "FOLLOW"
+    TRIPLE = "TRIPLE"
+    VOTE = "VOTE"
     LESS = "LESS"
     DISLIKE = "DISLIKE"
     WATCH = "WATCH"
@@ -37,6 +43,9 @@ class ClientEvent(APIModel):
             "EXPOSURE": EventType.IMPRESSION,
             "SERIOUS_EXPOSURE": EventType.SERIOUS_IMPRESSION,
             "DOWNRANK": EventType.LESS,
+            "COLLECT": EventType.FAVORITE,
+            "FAVOURITE": EventType.FAVORITE,
+            "THREE_LINK": EventType.TRIPLE,
         }
         return aliases.get(str(value).upper(), str(value).upper())
 
@@ -59,12 +68,46 @@ class EventBatchRequest(APIModel):
 class EventError(APIModel):
     event_id: str
     error: str
+    retryable: bool = False
 
 
 class EventBatchResponse(APIModel):
     accepted: int
     duplicates: int
     errors: list[EventError] = Field(default_factory=list)
+
+
+VerifiedInteractionName = Literal[
+    "LIKE", "COIN", "FAVORITE", "COMMENT", "FOLLOW", "TRIPLE", "VOTE"
+]
+
+
+class InteractionStateRequest(APIModel):
+    bvids: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator("bvids")
+    @classmethod
+    def normalize_bvids(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            bvid = extract_bvid(value)
+            if not bvid:
+                raise ValueError(f"invalid bvid: {value}")
+            canonical = bvid
+            if canonical not in seen:
+                seen.add(canonical)
+                normalized.append(bvid)
+        return normalized
+
+
+class InteractionStateItem(APIModel):
+    bvid: str
+    active: list[VerifiedInteractionName] = Field(default_factory=list)
+
+
+class InteractionStateResponse(APIModel):
+    items: list[InteractionStateItem]
 
 
 class Video(APIModel):
@@ -83,32 +126,11 @@ class Video(APIModel):
     pubdate: int | None = None
 
 
-class RankedCandidate(APIModel):
-    impression_id: str
-    position: int
-    ranker: Literal["bili", "mine"]
-    score: float
-    exploration: bool = False
-    reason: str = ""
-    official_position: int = 0
-    video: Video
-
-
 class FeedRunRequest(APIModel):
     mode: Literal["auto", "shadow", "interleaving", "mine"] = "auto"
     limit: int = Field(default=12, ge=1, le=24)
     manual_bvids: list[str] = Field(default_factory=list, max_length=24)
     manual_probe: bool = False
-
-
-class FeedRunResponse(APIModel):
-    run_id: str
-    mode: str
-    algorithm_version: str
-    seed: int
-    random_seed: int
-    candidates: list[RankedCandidate]
-    provider: dict[str, Any]
 
 
 class ManualCandidate(APIModel):
@@ -150,11 +172,6 @@ class ManualImportRequest(APIModel):
         if not self.items:
             raise ValueError("至少提供一个候选")
         return self
-
-
-class ManualImportResponse(APIModel):
-    imported: int
-    bvids: list[str]
 
 
 class InstructionParseRequest(APIModel):
@@ -245,6 +262,10 @@ class CloudSettingsRequest(APIModel):
     kimi_enabled: bool
 
 
+class PhaseOverrideRequest(APIModel):
+    phase: str | None = None
+
+
 class WatchHistoryItem(APIModel):
     bvid: str
     cid: int | None = None
@@ -252,11 +273,3 @@ class WatchHistoryItem(APIModel):
     duration: int
     viewed_at: int
     source_id: str | None = None
-
-
-class HealthResponse(APIModel):
-    status: Literal["ok", "degraded"]
-    database: dict[str, Any]
-    provider: dict[str, Any]
-    cloud: dict[str, Any]
-    backup: dict[str, Any]

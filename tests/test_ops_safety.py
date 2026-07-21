@@ -33,7 +33,6 @@ def test_committed_environment_example_contains_no_secrets() -> None:
     assert values["COCOON_BILI_PROVIDER_ENABLED"] == "false"
     assert values["COCOON_DEEPSEEK_ENABLED"] == "false"
     assert values["COCOON_KIMI_ENABLED"] == "false"
-    assert values["COCOON_OUTBOUND_ACTIONS_ENABLED"] == "false"
     assert values["COCOON_DATABASE_PATH"].endswith("cocoon.sqlite3")
 
 

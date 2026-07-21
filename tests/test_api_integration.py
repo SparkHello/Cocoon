@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.cocoon.config import Settings
 from backend.cocoon.main import create_app
-from backend.cocoon.recommender import satisfaction_reward
+from backend.cocoon.recommender import position_weight_factor, satisfaction_reward
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -341,9 +342,14 @@ def test_watch_signal_quality_scales_posterior_evidence(api) -> None:
         assert row is not None
         return float(row["evidence_count"])
 
-    assert global_evidence() == pytest.approx(1.6)
+    # Position debias applies on top of signal quality: the self-report sits at
+    # position 0 (factor 1.0), the away estimate at position 1 (IPS uplift).
+    expected = 1.0 * position_weight_factor(
+        "WATCH", first["position"]
+    ) + 0.6 * position_weight_factor("WATCH", second["position"])
+    assert global_evidence() == pytest.approx(expected)
     assert services.events.rebuild_posteriors() == 2
-    assert global_evidence() == pytest.approx(1.6)
+    assert global_evidence() == pytest.approx(expected)
     stored_confidence = services.db.scalar(
         "SELECT attribution_confidence FROM watch_observations WHERE source_observation_id='watch-auto-away'"
     )
@@ -407,7 +413,7 @@ def test_history_watch_precision_beats_later_client_estimate(api) -> None:
     assert payload["average_reward"] < satisfaction_reward(duration, duration)
 
 
-def test_semantic_matching_covers_interleaving_and_mine_but_not_shadow(api) -> None:
+def test_semantic_matching_is_shared_by_shadow_interleaving_and_mine(api) -> None:
     client, services = api
 
     class RecordingDeepSeek:
@@ -439,13 +445,138 @@ def test_semantic_matching_covers_interleaving_and_mine_but_not_shadow(api) -> N
     )
 
     _feed(client, mode="shadow")
-    assert len(stub.calls) == 0
-
-    _feed(client, mode="interleaving")
     assert len(stub.calls) == 1
 
-    _feed(client, mode="mine")
+    _feed(client, mode="interleaving")
     assert len(stub.calls) == 2
+
+    _feed(client, mode="mine")
+    assert len(stub.calls) == 3
+
+
+def test_next_run_positive_preference_immediately_reorders_shadow_homepage(api) -> None:
+    client, services = api
+    parsed = client.post(
+        "/api/instructions/parse",
+        json={"text": "下一轮多来点轻松的", "default_lifecycle": "next_run"},
+    ).json()
+    assert parsed["status"] == "applied"
+
+    feed = _feed(client, mode="shadow")
+
+    expected_light = {
+        "BV1xx411c7mD",
+        "BV17x411w7KC",
+        "BV1i7411G7N9",
+        "BV1W4411B7pB",
+    }
+    assert {item["video"]["bvid"] for item in feed["candidates"][:4]} == expected_light
+    assert feed["filter_status"]["state"] == "applied"
+    assert feed["filter_status"]["next_run_count"] == 1
+    assert feed["filter_status"]["policy_adjusted"] is True
+    assert any("轻松" in item["reason"] for item in feed["candidates"][:4])
+    assert services.db.scalar(
+        "SELECT COUNT(*) FROM preferences_current WHERE lifecycle='next_run' AND active=1"
+    ) == 0
+
+    # The temporary rule was consumed by exactly one run; provider order returns.
+    following = _feed(client, mode="shadow")
+    assert following["candidates"][1]["video"]["bvid"] == "BV1GJ411x7h7"
+
+
+def test_shadow_hard_filter_uses_expanded_pool_without_relaxing_rule(
+    api, tmp_path: Path
+) -> None:
+    client, services = api
+    fixture_path = tmp_path / "expanded-candidates.json"
+    items = []
+    for index in range(30):
+        blocked = index < 12
+        items.append(
+            {
+                "bvid": f"BVEXPANDED{index:02d}",
+                "title": f"{'屏蔽主题' if blocked else '可用主题'} 第 {index} 条",
+                "up_mid": index + 1,
+                "up_name": f"UP {index}",
+                "duration": 300,
+                "tname": "游戏",
+                "tags": [],
+                "source": "fixture",
+            }
+        )
+    fixture_path.write_text(json.dumps({"items": items}), encoding="utf-8")
+    services.feed.fixture.path = fixture_path
+    services.preferences.create_from_actions(
+        [
+            {
+                "polarity": "negative",
+                "scope_type": "tag",
+                "scope_value": "屏蔽主题",
+                "condition": "",
+                "exceptions": [],
+                "weight": 0.9,
+                "hard_filter": True,
+            }
+        ],
+        lifecycle="persistent",
+        source="confirmed",
+        evidence_id="expanded-pool-hard-filter",
+    )
+
+    feed = _feed(client, mode="shadow")
+
+    assert len(feed["candidates"]) == 12
+    assert all("屏蔽主题" not in item["video"]["title"] for item in feed["candidates"])
+    assert feed["filter_status"]["removed"] == 12
+    assert feed["filter_status"]["backfilled"] == 12
+    assert feed["filter_status"]["shortfall"] == 0
+    assert feed["provider"]["candidate_pool"]["hard_filter_relaxed"] is False
+    assert feed["provider"]["candidate_pool"]["target"] == 48
+    assert feed["provider"]["candidate_pool"]["collected"] == 30
+
+
+def test_run_snapshot_persists_stat_and_score_adjustments(api, tmp_path: Path) -> None:
+    client, services = api
+    fixture_path = tmp_path / "quality-candidates.json"
+    now_seconds = int(time.time())
+    items = [
+        {
+            "bvid": f"BVQUALITY{index:02d}",
+            "title": f"质量候选 {index}",
+            "up_mid": index + 1,
+            "up_name": f"Quality UP {index}",
+            "duration": 300,
+            "tname": "知识",
+            "tags": ["质量"],
+            "pubdate": now_seconds - 2 * 86_400,
+            "stat": {
+                "view": 100_000,
+                "like": 12_000,
+                "coin": 2_000,
+                "favorite": 3_000,
+            },
+            "source": "fixture",
+        }
+        for index in range(12)
+    ]
+    fixture_path.write_text(json.dumps({"items": items}), encoding="utf-8")
+    services.feed.fixture.path = fixture_path
+
+    feed = _feed(client, limit=2, mode="mine")
+
+    metadata = json.loads(
+        services.db.scalar("SELECT metadata_json FROM feed_runs WHERE id=?", (feed["run_id"],))
+    )
+    assert metadata["candidate_snapshot"][0]["stat"]["view"] == 100_000
+    payloads = [
+        json.loads(row["payload_json"])
+        for row in services.db.fetch_all(
+            "SELECT payload_json FROM run_candidates WHERE run_id=?", (feed["run_id"],)
+        )
+    ]
+    assert payloads
+    assert all("homepage_preference_adjustment" in payload for payload in payloads)
+    assert all(0 < payload["quality_adjustment"] <= 0.03 for payload in payloads)
 
 
 def test_event_retry_is_atomic_when_preference_projection_fails_once(
@@ -491,6 +622,7 @@ def test_event_retry_is_atomic_when_preference_projection_fails_once(
     assert failed["accepted"] == 0
     assert failed["duplicates"] == 0
     assert failed["errors"][0]["event_id"] == "event-atomic-retry"
+    assert failed["errors"][0]["retryable"] is True
     assert services.db.scalar(
         "SELECT COUNT(*) FROM interaction_events WHERE id='event-atomic-retry'"
     ) == 0
@@ -590,3 +722,74 @@ def test_instruction_confirm_and_token_guarded_rollback(api) -> None:
         "SELECT COUNT(*) FROM preference_events WHERE preference_id=?",
         (preference_id,),
     ) == 2
+
+
+def test_posterior_evidence_decays_with_age(api) -> None:
+    client, services = api
+    feed = _feed(client, limit=1)
+    candidate = feed["candidates"][0]
+    impression_id = candidate["impression_id"]
+    now = time.time_ns() // 1_000_000
+    events = [
+        _event("decay-old-like", impression_id, "LIKE", client_ts=now - 46 * 86_400_000),
+        _event("decay-new-like", impression_id, "LIKE", client_ts=now),
+    ]
+    assert client.post("/api/events/batch", json={"events": events}).json() == {
+        "accepted": 2,
+        "duplicates": 0,
+        "errors": [],
+    }
+
+    def global_evidence() -> float:
+        row = services.db.fetch_one(
+            "SELECT evidence_count FROM feature_posteriors WHERE feature_key='global'"
+        )
+        assert row is not None
+        return float(row["evidence_count"])
+
+    # LIKE weight is 3.0; the 46-day-old one decays to 0.5 ** (46/45) of itself.
+    expected = 3.0 * (1 + 0.5 ** (46 / 45))
+    assert global_evidence() == pytest.approx(expected, rel=1e-3)
+    assert services.events.rebuild_posteriors() == 2
+    assert global_evidence() == pytest.approx(expected, rel=1e-3)
+
+
+def test_implicit_watch_weight_scales_with_display_position(api) -> None:
+    client, services = api
+    feed = _feed(client, limit=12)
+    top, deep = feed["candidates"][0], feed["candidates"][11]
+    now = time.time_ns() // 1_000_000
+    events = [
+        _event(
+            "position-watch-top",
+            top["impression_id"],
+            "WATCH",
+            client_ts=now,
+            metadata={"watch_seconds": 60, "duration": top["video"]["duration"]},
+        ),
+        _event(
+            "position-watch-deep",
+            deep["impression_id"],
+            "WATCH",
+            client_ts=now + 1,
+            metadata={"watch_seconds": 60, "duration": deep["video"]["duration"]},
+        ),
+    ]
+    assert client.post("/api/events/batch", json={"events": events}).json() == {
+        "accepted": 2,
+        "duplicates": 0,
+        "errors": [],
+    }
+
+    # Same watch, same default quality: the deep card had to beat more of the
+    # feed to be chosen, so its evidence earns a bounded IPS uplift.
+    assert top["position"] == 0
+    expected = position_weight_factor("WATCH", top["position"]) + position_weight_factor(
+        "WATCH", deep["position"]
+    )
+    assert position_weight_factor("WATCH", deep["position"]) > 1.0
+    row = services.db.fetch_one(
+        "SELECT evidence_count FROM feature_posteriors WHERE feature_key='global'"
+    )
+    assert row is not None
+    assert float(row["evidence_count"]) == pytest.approx(expected, rel=1e-3)

@@ -10,6 +10,7 @@ import {
 import type {
   AnomalyQuestion,
   FeedCandidate,
+  FeedFilterStatus,
   FeedRun,
   ManualCandidateResult,
   Metrics,
@@ -17,6 +18,7 @@ import type {
   PreferenceCollection,
   RollbackPreview,
   SystemHealth,
+  VerifiedInteractionType,
 } from './types'
 
 const API = '/api'
@@ -33,14 +35,16 @@ class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, timeoutMs = 9_000): Promise<T> {
   const controller = new AbortController()
-  const timer = window.setTimeout(() => controller.abort(), 9_000)
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
+    const headers: Record<string, string> = { ...(init?.headers as Record<string, string> || {}) }
+    if (init?.body) headers['Content-Type'] = 'application/json'
     const response = await fetch(`${API}${path}`, {
       ...init,
       signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+      headers,
     })
     if (!response.ok) {
       const detail = await response.text().catch(() => '')
@@ -71,15 +75,31 @@ const iso = (value: unknown, fallback = new Date().toISOString()) => {
   return fallback
 }
 
+const safeUrl = (value: unknown, bvid: string) => {
+  const url = str(value, `https://www.bilibili.com/video/${bvid}`)
+  return /^https?:\/\//i.test(url) ? url : `https://www.bilibili.com/video/${bvid}`
+}
+
 function normalizeCandidate(rawValue: unknown, index: number): FeedCandidate {
   const raw = rec(rawValue)
   const video = rec(raw.video)
   const owner = rec(video.owner ?? raw.owner)
   const ranker = rec(raw.ranker)
+  const rankerName = str(ranker.source ?? raw.ranker).toLowerCase()
   const bvid = str(video.bvid ?? raw.bvid, `unknown-${index}`)
   const tagsRaw = video.tags ?? raw.tags
   const tags = Array.isArray(tagsRaw)
     ? tagsRaw.map((tag) => typeof tag === 'string' ? tag : str(rec(tag).name)).filter(Boolean)
+    : []
+  const position = typeof raw.position === 'number' ? raw.position + 1 : index + 1
+  const officialPosition = typeof (ranker.official_position ?? raw.official_position) === 'number'
+    ? num(ranker.official_position ?? raw.official_position) + 1
+    : undefined
+  const reason = str(ranker.reason ?? raw.reason ?? raw.why, raw.exploration === true ? '来自基础分前 70% 的探索候选' : '来自本次候选集')
+  const allowedInteractions = new Set<VerifiedInteractionType>(['LIKE', 'COIN', 'FAVORITE', 'COMMENT', 'FOLLOW', 'TRIPLE', 'VOTE'])
+  const activeRaw = raw.active_interactions ?? raw.activeInteractions
+  const activeInteractions = Array.isArray(activeRaw)
+    ? activeRaw.map((value) => String(value).toUpperCase() as VerifiedInteractionType).filter((value) => allowedInteractions.has(value))
     : []
   return {
     impressionId: str(raw.impression_id ?? raw.impressionId, `${bvid}-${Date.now()}-${index}`),
@@ -90,22 +110,66 @@ function normalizeCandidate(rawValue: unknown, index: number): FeedCandidate {
     upMid: idstr(owner.mid ?? video.up_mid ?? video.owner_mid ?? raw.owner_mid) || undefined,
     duration: num(video.duration ?? raw.duration),
     coverUrl: str(video.pic ?? video.cover_url ?? raw.pic ?? raw.cover_url) || undefined,
-    url: str(video.url ?? raw.url, `https://www.bilibili.com/video/${bvid}`),
-    source: raw.exploration === true ? '探索位' : str(ranker.source ?? raw.ranker ?? video.source ?? raw.source, '首页候选'),
-    reason: str(ranker.reason ?? raw.reason ?? raw.why, raw.exploration === true ? '来自基础分前 70% 的探索候选' : '来自本次候选集'),
+    url: safeUrl(video.url ?? raw.url, bvid),
+    source: raw.exploration === true
+      ? '探索位'
+      : rankerName === 'mine'
+        ? 'Cocoon 重排'
+        : rankerName === 'bili'
+          ? reason.startsWith('明确偏好') || (officialPosition !== undefined && officialPosition !== position) ? '首页筛选' : '首页原序'
+          : str(video.source ?? raw.source, '首页候选'),
+    reason,
     category: str(video.category ?? video.tname ?? raw.category ?? raw.tname) || undefined,
     tags,
     // The database keeps zero-based positions; the product UI is one-based.
-    position: typeof raw.position === 'number' ? raw.position + 1 : index + 1,
-    officialPosition: num(ranker.official_position ?? raw.official_position) || undefined,
-    modelPosition: num(ranker.model_position ?? raw.model_position) || undefined,
+    position,
+    officialPosition,
+    modelPosition: typeof (ranker.model_position ?? raw.model_position ?? raw.position) === 'number'
+      ? num(ranker.model_position ?? raw.model_position ?? raw.position) + 1
+      : undefined,
     score: num(ranker.score ?? raw.score) || undefined,
+    activeInteractions,
+  }
+}
+
+function normalizeFilterStatus(rawValue: unknown): FeedFilterStatus | undefined {
+  const raw = rec(rawValue)
+  if (!Object.keys(raw).length) return undefined
+  const reasonsRaw = raw.reasons ?? raw.rules ?? raw.labels
+  return {
+    state: str(raw.state, 'not_applied'),
+    removed: num(raw.removed ?? raw.filtered_count ?? raw.filteredCount),
+    remaining: typeof (raw.remaining ?? raw.remaining_count ?? raw.remainingCount) === 'number'
+      ? num(raw.remaining ?? raw.remaining_count ?? raw.remainingCount)
+      : undefined,
+    activeCount: typeof (raw.active_count ?? raw.activeCount ?? raw.rule_count ?? raw.ruleCount) === 'number'
+      ? num(raw.active_count ?? raw.activeCount ?? raw.rule_count ?? raw.ruleCount)
+      : undefined,
+    matched: typeof raw.matched === 'number' ? num(raw.matched) : undefined,
+    reordered: typeof raw.reordered === 'boolean' ? raw.reordered : undefined,
+    policyAdjusted: typeof (raw.policy_adjusted ?? raw.policyAdjusted) === 'boolean'
+      ? Boolean(raw.policy_adjusted ?? raw.policyAdjusted)
+      : undefined,
+    displayed: typeof raw.displayed === 'number' ? num(raw.displayed) : undefined,
+    backfilled: typeof raw.backfilled === 'number' ? num(raw.backfilled) : undefined,
+    shortfall: typeof raw.shortfall === 'number' ? num(raw.shortfall) : undefined,
+    persistentCount: typeof (raw.persistent_count ?? raw.persistentCount) === 'number'
+      ? num(raw.persistent_count ?? raw.persistentCount)
+      : undefined,
+    nextRunCount: typeof (raw.next_run_count ?? raw.nextRunCount) === 'number'
+      ? num(raw.next_run_count ?? raw.nextRunCount)
+      : undefined,
+    semanticState: str(raw.semantic_state ?? raw.semanticState) || undefined,
+    reasons: Array.isArray(reasonsRaw)
+      ? reasonsRaw.map((value) => typeof value === 'string' ? value : str(rec(value).label ?? rec(value).reason)).filter(Boolean)
+      : str(raw.reason) ? [str(raw.reason)] : [],
   }
 }
 
 function normalizeFeed(rawValue: unknown): FeedRun {
   const raw = rec(rawValue)
   const items = Array.isArray(raw.candidates) ? raw.candidates : Array.isArray(raw.items) ? raw.items : []
+  const provider = rec(raw.provider_status ?? raw.provider)
   return {
     runId: str(raw.run_id ?? raw.runId, `run-${Date.now()}`),
     mode: str(raw.mode, 'shadow'),
@@ -114,7 +178,6 @@ function normalizeFeed(rawValue: unknown): FeedRun {
     createdAt: iso(raw.created_at ?? raw.createdAt),
     candidates: items.map(normalizeCandidate),
     provider: (() => {
-      const provider = rec(raw.provider_status ?? raw.provider)
       const circuit = rec(provider.circuit)
       return {
         state: str(circuit.state ?? provider.state ?? provider.status, 'healthy'),
@@ -125,6 +188,7 @@ function normalizeFeed(rawValue: unknown): FeedRun {
         source: str(provider.source ?? provider.name) || undefined,
       }
     })(),
+    filterStatus: normalizeFilterStatus(raw.filter_status ?? raw.filterStatus ?? provider.filter_status ?? provider.filterStatus),
   }
 }
 
@@ -279,13 +343,20 @@ function normalizeHealth(rawValue: unknown): SystemHealth {
   }
 }
 
+function isNetworkError(error: unknown): boolean {
+  return error instanceof TypeError
+}
+
 async function withFixture<T>(real: () => Promise<T>, fallback: () => T): Promise<T> {
   if (fixtureMode()) return fallback()
   try {
     return await real()
   } catch (error) {
-    console.info('Cocoon API unavailable; using local fixture.', error)
-    return fallback()
+    if (isNetworkError(error)) {
+      console.info('Cocoon API unavailable; using local fixture.', error)
+      return fallback()
+    }
+    throw error
   }
 }
 
@@ -299,7 +370,7 @@ export const api = {
     async () => normalizeFeed(await request<unknown>('/feed-runs', {
       method: 'POST',
       body: JSON.stringify({ mode: mode === 'interleave' ? 'interleaving' : mode === 'rerank' ? 'mine' : mode, limit: 12 }),
-    })),
+    }, 15_000)),
     () => fixtureFeed(mode),
   ),
 
@@ -312,14 +383,44 @@ export const api = {
     () => [] as FeedCandidate[],
   ),
 
+  getCurrentInteractions: (bvids: string[]) => withFixture(
+    async () => {
+      const raw = rec(await request<unknown>('/interactions/current', {
+        method: 'POST',
+        body: JSON.stringify({ bvids }),
+      }))
+      const allowed = new Set<VerifiedInteractionType>(['LIKE', 'COIN', 'FAVORITE', 'COMMENT', 'FOLLOW', 'TRIPLE', 'VOTE'])
+      const items = Array.isArray(raw.items) ? raw.items : []
+      return Object.fromEntries(items.map((value) => {
+        const item = rec(value)
+        const active = Array.isArray(item.active)
+          ? item.active.map((type) => String(type).toUpperCase() as VerifiedInteractionType).filter((type) => allowed.has(type))
+          : []
+        return [str(item.bvid), active]
+      }).filter(([bvid]) => Boolean(bvid))) as Record<string, VerifiedInteractionType[]>
+    },
+    () => ({} as Record<string, VerifiedInteractionType[]>),
+  ),
+
   parseInstruction: (text: string, defaultLifecycle: 'next_run' | 'persistent' = 'persistent') => writeOrFixture(
     async () => normalizeInstruction(await request<unknown>('/instructions/parse', { method: 'POST', body: JSON.stringify({ text, default_lifecycle: defaultLifecycle }) })),
     () => fixtureParse(text),
   ),
 
-  confirmInstruction: (parseId: string, _actions: unknown[]) => writeOrFixture(
+  confirmInstruction: (parseId: string, actions: ParsedInstruction['actions']) => writeOrFixture(
     () => request<{ ok: boolean; preference_ids?: string[] }>('/instructions/confirm', {
-      method: 'POST', body: JSON.stringify({ instruction_id: parseId, confirmed: true }),
+      method: 'POST', body: JSON.stringify({
+        instruction_id: parseId,
+        confirmed: true,
+        actions: actions.map((action) => ({
+          action_id: action.actionId,
+          direction: action.direction,
+          target: action.target,
+          lifecycle: action.lifecycle,
+          weight: action.weight,
+          hard_filter: action.hardFilter,
+        })),
+      }),
     }),
     () => ({ ok: true, preference_ids: [`fixture-pref-${Date.now()}`] }),
   ),
@@ -410,5 +511,22 @@ export const api = {
       return { accepted: imported > 0, bvid: bvids[0], message: imported > 0 ? `已加入 ${imported} 条候选` : '没有导入任何候选' }
     },
     () => ({ accepted: /^BV[\w]+$/i.test(input.trim()) || /bilibili\.com\/video\//.test(input), bvid: input.match(/BV[\w]+/i)?.[0], message: '已加入下一次候选池' }),
+  ),
+
+  importCandidates: (input: string) => writeOrFixture(
+    async () => {
+      const raw = rec(await request<unknown>('/candidates/manual', { method: 'POST', body: JSON.stringify({ input }) }))
+      const imported = num(raw.imported)
+      return { imported, message: imported > 0 ? `已加入 ${imported} 条候选` : '没有导入任何候选' }
+    },
+    () => ({ imported: 0, message: '演示模式不支持导入' }),
+  ),
+
+  setPhaseOverride: (phase: string | null) => writeOrFixture(
+    () => request<{ ok: boolean; phase_override: string | null; effective_phase: string }>('/system/phase-override', {
+      method: 'POST',
+      body: JSON.stringify({ phase }),
+    }),
+    () => ({ ok: true, phase_override: phase, effective_phase: phase || 'shadow' }),
   ),
 }

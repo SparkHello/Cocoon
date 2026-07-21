@@ -12,7 +12,10 @@ from .models import (
     InstructionConfirmRequest,
     InstructionParseRequest,
     InstructionUndoRequest,
+    InteractionStateRequest,
+    InteractionStateResponse,
     ManualImportRequest,
+    PhaseOverrideRequest,
     QuestionAnswerRequest,
     RollbackApplyRequest,
     RollbackRequest,
@@ -33,14 +36,19 @@ def build_router() -> APIRouter:
 
     @router.get("/feed-runs/{run_id}/candidates")
     async def feed_run_candidates(run_id: str, request: Request):
-        items = _services(request).feed.run_candidates(run_id)
-        if not items:
+        feed = _services(request).feed
+        items = feed.run_candidates(run_id)
+        if not items and not feed.run_exists(run_id):
             raise HTTPException(404, "feed run not found")
         return {"run_id": run_id, "candidates": items}
 
     @router.post("/events/batch")
     async def events_batch(payload: EventBatchRequest, request: Request):
         return await _services(request).events.ingest(payload.events)
+
+    @router.post("/interactions/current", response_model=InteractionStateResponse)
+    async def current_interactions(payload: InteractionStateRequest, request: Request):
+        return _services(request).events.current_verified_interactions(payload.bvids)
 
     @router.post("/instructions/parse")
     async def parse_instruction(payload: InstructionParseRequest, request: Request):
@@ -117,14 +125,16 @@ def build_router() -> APIRouter:
 
     @router.get("/metrics")
     async def metrics(request: Request, days: int = 30):
-        result = _services(request).metrics.summary(min(365, max(1, days)))
+        days = min(365, max(1, days))
+        result = _services(request).metrics.summary(days)
         interleaving = result["interleaving"]
         result.update(
             valid_impressions=result["effective_impressions"],
             interleaving_samples=interleaving["samples"],
             relative_lift=interleaving["relative_lift"],
             win_probability=interleaving["mine_win_probability"],
-            phase=_services(request).feed._auto_mode(),
+            # 默认 30 天窗口时复用已算好的 summary，避免晋升门控再跑一次蒙特卡洛。
+            phase=_services(request).feed.current_phase(result if days == 30 else None),
         )
         return result
 
@@ -228,7 +238,7 @@ def build_router() -> APIRouter:
         if missing:
             raise HTTPException(
                 409,
-                f"请先把 {'、'.join(missing)} 密钥存入 Windows Credential Manager",
+                f"请先把 {'、'.join(missing)} 密钥存入系统凭据管理器",
             )
         try:
             services.deepseek.set_enabled(payload.deepseek_enabled)
@@ -250,6 +260,23 @@ def build_router() -> APIRouter:
             "deepseek_enabled": services.deepseek.enabled,
             "kimi_enabled": services.kimi.enabled,
         }
+
+    @router.post("/system/phase-override")
+    async def set_phase_override(payload: PhaseOverrideRequest, request: Request):
+        services = _services(request)
+        if payload.phase is not None and payload.phase not in {"shadow", "interleaving", "mine"}:
+            raise HTTPException(422, "phase must be shadow, interleaving, mine or null to clear")
+        timestamp = now_ms()
+        with services.db.transaction() as connection:
+            if payload.phase is None:
+                connection.execute("DELETE FROM app_settings WHERE key='phase_override'")
+            else:
+                connection.execute(
+                    "INSERT INTO app_settings(key,value_json,updated_at) VALUES('phase_override',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    (f'"{payload.phase}"', timestamp),
+                )
+        return {"ok": True, "phase_override": payload.phase, "effective_phase": services.feed.current_phase()}
 
     @router.post("/candidates/manual")
     async def manual_candidates(payload: ManualImportRequest, request: Request):

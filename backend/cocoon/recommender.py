@@ -10,9 +10,6 @@ from .config import SHANGHAI
 from .util import clamp
 
 
-ALGORITHM_VERSION = "cocoon-v1"
-
-
 def satisfaction_reward(watch_seconds: float, duration_seconds: float) -> float:
     """Reward balances absolute attention and completion for short and long videos."""
     watch = max(0.0, float(watch_seconds))
@@ -52,6 +49,63 @@ def context_bucket(value: datetime) -> str:
 def context_shrink(sample: float, global_mean: float, n: float, k: float = 12.0) -> float:
     weight = max(0.0, n) / (max(0.0, n) + max(0.0, k)) if n or k else 1.0
     return global_mean + weight * (sample - global_mean)
+
+
+def _stat_value(stat: Mapping[str, Any], key: str) -> float:
+    try:
+        return max(0.0, float(stat.get(key, 0) or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def quality_prior(video: Mapping[str, Any], at: datetime) -> float:
+    """Return a conservative, normalized platform-quality prior.
+
+    Engagement is normalized by views, while view velocity is normalized by the
+    video's age.  The result deliberately stays neutral when metadata is missing;
+    the caller applies a separate, small cap so popularity cannot masquerade as a
+    personal preference.
+    """
+    stat = video.get("stat")
+    if not isinstance(stat, Mapping):
+        return 0.5
+    views = _stat_value(stat, "view")
+    if views <= 0:
+        return 0.5
+
+    # Coins, favourites and shares are rarer intentional actions than likes;
+    # replies/danmaku are weak quality evidence and therefore receive low weight.
+    engagement_units = (
+        _stat_value(stat, "like")
+        + 1.5 * _stat_value(stat, "coin")
+        + 1.5 * _stat_value(stat, "favorite")
+        + 2.0 * _stat_value(stat, "share")
+        + 0.2 * _stat_value(stat, "reply")
+        + 0.1 * _stat_value(stat, "danmaku")
+    )
+    engagement_rate = engagement_units / views
+    saturated_rate = 1.0 - math.exp(-engagement_rate / 0.08)
+    # Small samples shrink to neutral instead of letting a handful of actions
+    # create an extreme prior.
+    reliability = views / (views + 2_000.0)
+    engagement_score = 0.5 + reliability * (saturated_rate - 0.5)
+
+    raw_pubdate = video.get("pubdate")
+    try:
+        pubdate = float(raw_pubdate or 0)
+    except (TypeError, ValueError):
+        pubdate = 0.0
+    if pubdate > 10_000_000_000:
+        pubdate /= 1_000.0
+    age_seconds = at.timestamp() - pubdate if pubdate > 0 else 0.0
+    if age_seconds <= 0:
+        return clamp(engagement_score)
+
+    age_days = max(1.0, age_seconds / 86_400.0)
+    views_per_day = views / age_days
+    velocity_score = clamp(math.log1p(views_per_day) / math.log1p(100_000.0))
+    # Velocity is useful for cold start, but ratio-based engagement dominates.
+    return clamp(0.85 * engagement_score + 0.15 * velocity_score)
 
 
 def video_features(video: Mapping[str, Any], at: datetime) -> list[tuple[str, float, bool]]:
@@ -98,9 +152,37 @@ def preference_matches(preference: Mapping[str, Any], video: Mapping[str, Any]) 
         preference_id = str(preference.get("id", ""))
         if isinstance(semantic_matches, Mapping) and preference_id in semantic_matches:
             return clamp(float(semantic_matches[preference_id]))
+        evaluated = {
+            str(item) for item in video.get("_semantic_evaluated", []) or []
+        }
+        if preference_id in evaluated or preference.get("hard_filter", False):
+            # A completed negative classification is authoritative.  An
+            # unevaluated hard rule is handled fail-closed by apply_hard_filters
+            # and must not be reinterpreted as a title-only condition here.
+            return 0.0
+        # Preserve the deterministic literal fallback for soft preferences when
+        # cloud classification is unavailable (for example "来点轻松的").
+        # This can reorder/downrank but can never bypass a hard exclusion.
+        haystack = " ".join(
+            [
+                str(video.get("title", "")),
+                str(video.get("tname", "")),
+                *map(str, video.get("tags", [])),
+            ]
+        ).casefold()
+        return 0.8 if value in haystack else 0.0
     tags = _tag_set(video)
     if scope_type == "tag":
-        return 1.0 if value in tags else max((0.7 for tag in tags if value in tag or tag in value), default=0.0)
+        if value in tags:
+            return 1.0
+        fuzzy = max((0.7 for tag in tags if value in tag or tag in value), default=0.0)
+        if fuzzy:
+            return fuzzy
+        # Homepage recommendation envelopes commonly omit tags.  Title/area are
+        # already present in that envelope and provide a safe, lower-strength
+        # fallback without issuing detail requests for the entire candidate pool.
+        title_and_area = f"{video.get('title', '')} {video.get('tname', '')}".casefold()
+        return 0.45 if value in title_and_area else 0.0
     if scope_type == "up":
         identities = {str(video.get("up_mid", "")).casefold(), str(video.get("up_name", "")).casefold()}
         return 1.0 if value in identities else 0.0
@@ -128,34 +210,210 @@ def _matches_exception(preference: Mapping[str, Any], video: Mapping[str, Any]) 
     return False
 
 
+def _effective_preference(preference: Mapping[str, Any]) -> bool:
+    if not preference.get("active", True) or preference.get("shadow", False):
+        return False
+    try:
+        return float(preference.get("confidence", 0.0)) >= 0.55
+    except (TypeError, ValueError):
+        return False
+
+
+def _preference_effects(
+    preferences: Sequence[Mapping[str, Any]],
+    video: Mapping[str, Any],
+    *,
+    cap: float = 0.35,
+) -> tuple[float, list[tuple[Mapping[str, Any], float]]]:
+    adjustment = 0.0
+    matched: list[tuple[Mapping[str, Any], float]] = []
+    for preference in preferences:
+        if not _effective_preference(preference) or _matches_exception(preference, video):
+            continue
+        confidence = float(preference.get("confidence", 0.0))
+        confidence_factor = 1.0 if confidence >= 0.75 else 0.5
+        match = preference_matches(preference, video)
+        if not match:
+            continue
+        sign = 1.0 if preference.get("polarity") == "positive" else -1.0
+        adjustment += (
+            sign
+            * match
+            * float(preference.get("weight", 0.5))
+            * confidence_factor
+            * 0.15
+        )
+        matched.append((preference, match))
+    return max(-cap, min(cap, adjustment)), matched
+
+
 def apply_hard_filters(
     candidates: Sequence[Mapping[str, Any]], preferences: Sequence[Mapping[str, Any]]
 ) -> tuple[list[Mapping[str, Any]], dict[str, Any]]:
     hard_filters = [
         preference
         for preference in preferences
-        if preference.get("active", True)
-        and not preference.get("shadow", False)
+        if _effective_preference(preference)
         and preference.get("hard_filter", False)
         and preference.get("polarity") == "negative"
         and float(preference.get("confidence", 0)) >= 0.75
     ]
     if not hard_filters:
-        return list(candidates), {"state": "not_applied", "removed": 0}
+        return list(candidates), {
+            "state": "not_applied",
+            "removed": 0,
+            "remaining": len(candidates),
+            "active_count": 0,
+            "reasons": [],
+        }
     output: list[Mapping[str, Any]] = []
     removed = 0
+    removed_by: dict[str, int] = {}
+    unavailable_by: dict[str, int] = {}
     for candidate in candidates:
-        blocked = any(
-            preference_matches(preference, candidate) > 0
-            and not _matches_exception(preference, candidate)
-            for preference in hard_filters
-        )
+        blockers: list[Mapping[str, Any]] = []
+        unavailable: list[Mapping[str, Any]] = []
+        evaluated = {
+            str(preference_id)
+            for preference_id in candidate.get("_semantic_evaluated", []) or []
+        }
+        for preference in hard_filters:
+            if _matches_exception(preference, candidate):
+                continue
+            preference_id = str(preference.get("id", ""))
+            if (
+                preference.get("scope_type") == "semantic"
+                and preference_id not in evaluated
+            ):
+                # Unknown is not equivalent to a negative classification for a
+                # user-requested hard exclusion.  Keep the safety boundary by
+                # withholding this candidate until it can be evaluated.
+                blockers.append(preference)
+                unavailable.append(preference)
+            elif preference_matches(preference, candidate) > 0:
+                blockers.append(preference)
+        blocked = bool(blockers)
         if blocked:
             removed += 1
+            for preference in blockers:
+                key = str(preference.get("id") or preference.get("scope_value") or "unknown")
+                removed_by[key] = removed_by.get(key, 0) + 1
+            for preference in unavailable:
+                key = str(preference.get("id") or preference.get("scope_value") or "unknown")
+                unavailable_by[key] = unavailable_by.get(key, 0) + 1
         else:
             output.append(candidate)
     state = "all_filtered" if not output and candidates else "applied"
-    return output, {"state": state, "removed": removed, "remaining": len(output)}
+    reasons = []
+    for preference in hard_filters:
+        key = str(preference.get("id") or preference.get("scope_value") or "unknown")
+        count = removed_by.get(key, 0)
+        unavailable_count = unavailable_by.get(key, 0)
+        matched_count = max(0, count - unavailable_count)
+        if matched_count:
+            reasons.append(
+                f"过滤「{preference.get('scope_value')}」{matched_count} 条"
+            )
+        if unavailable_count:
+            reasons.append(
+                f"语义规则「{preference.get('scope_value')}」未能验证，"
+                f"安全拦截 {unavailable_count} 条"
+            )
+    return output, {
+        "state": state,
+        "removed": removed,
+        "remaining": len(output),
+        "active_count": len(hard_filters),
+        "reasons": reasons,
+    }
+
+
+def prepare_homepage_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    preferences: Sequence[Mapping[str, Any]],
+    *,
+    preference_cap: float = 0.35,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Apply the deterministic user-rule layer shared by every feed phase.
+
+    This layer intentionally contains no Thompson samples, learned posterior or
+    quality prior.  It lets explicit persistent/next-run instructions affect the
+    homepage immediately while keeping the later learning experiment separable.
+    """
+    filtered, hard_status = apply_hard_filters(candidates, preferences)
+    effective = [preference for preference in preferences if _effective_preference(preference)]
+    prepared: list[tuple[int, dict[str, Any], float, list[tuple[Mapping[str, Any], float]]]] = []
+    match_counts: dict[str, int] = {}
+    for index, raw_candidate in enumerate(filtered):
+        candidate = dict(raw_candidate)
+        adjustment, matches = _preference_effects(
+            effective, candidate, cap=preference_cap
+        )
+        for preference, _strength in matches:
+            key = str(preference.get("id") or preference.get("scope_value") or "unknown")
+            match_counts[key] = match_counts.get(key, 0) + 1
+        candidate["_homepage_preference_adjustment"] = adjustment
+        prepared.append((index, candidate, adjustment, matches))
+
+    # Python's sort is stable, so ties preserve the provider's homepage order.
+    prepared.sort(key=lambda item: -item[2])
+    removed = int(hard_status.get("removed", 0))
+    ordered: list[dict[str, Any]] = []
+    for _index, candidate, adjustment, matches in prepared:
+        positive = [
+            str(preference.get("scope_value"))
+            for preference, _ in matches
+            if preference.get("polarity") == "positive"
+        ]
+        negative = [
+            str(preference.get("scope_value"))
+            for preference, _ in matches
+            if preference.get("polarity") == "negative"
+        ]
+        if adjustment > 0 and positive:
+            reason = f"明确偏好：首页优先「{'、'.join(positive[:2])}」"
+        elif adjustment < 0 and negative:
+            reason = f"明确偏好：首页后移「{'、'.join(negative[:2])}」"
+        elif matches:
+            reason = "明确偏好：首页规则综合调整"
+        elif removed:
+            reason = "硬筛选后保留首页原序"
+        else:
+            reason = "首页原始候选顺序"
+        candidate["_homepage_reason"] = reason
+        ordered.append(candidate)
+
+    before = [str(candidate.get("bvid")) for candidate in filtered]
+    after = [str(candidate.get("bvid")) for candidate in ordered]
+    reasons = list(hard_status.get("reasons", []))
+    for preference in effective:
+        key = str(preference.get("id") or preference.get("scope_value") or "unknown")
+        count = match_counts.get(key, 0)
+        if not count or (
+            preference.get("hard_filter") and preference.get("polarity") == "negative"
+        ):
+            continue
+        verb = "优先" if preference.get("polarity") == "positive" else "后移"
+        reasons.append(f"{verb}「{preference.get('scope_value')}」{count} 条")
+
+    state = hard_status.get("state", "not_applied")
+    if state != "all_filtered":
+        state = "applied" if effective else "not_applied"
+    return ordered, {
+        "state": state,
+        "removed": removed,
+        "remaining": len(ordered),
+        "active_count": len(effective),
+        "matched": sum(match_counts.values()),
+        "reordered": before != after,
+        "reasons": reasons,
+        "persistent_count": sum(
+            preference.get("lifecycle") != "next_run" for preference in effective
+        ),
+        "next_run_count": sum(
+            preference.get("lifecycle") == "next_run" for preference in effective
+        ),
+    }
 
 
 @dataclass(slots=True)
@@ -177,6 +435,7 @@ class Score:
     model_score: float
     preference_adjustment: float
     final_score: float
+    quality_adjustment: float = 0.0
     exploration: bool = False
     reason: str = ""
 
@@ -186,7 +445,9 @@ class Recommender:
     posteriors: Mapping[str, Posterior | Mapping[str, Any]] = field(default_factory=dict)
     mmr_lambda: float = 0.8
     context_k: float = 12.0
+    feature_k: float = 6.0
     preference_cap: float = 0.35
+    quality_prior_cap: float = 0.03
     last_filter_status: dict[str, Any] = field(default_factory=dict, init=False)
 
     def _posterior(self, key: str) -> Posterior:
@@ -219,12 +480,29 @@ class Recommender:
             if key not in sample_cache:
                 posterior = self._posterior(key)
                 sampled = rng.betavariate(max(posterior.alpha, 1e-6), max(posterior.beta, 1e-6))
-                if contextual:
-                    sampled = context_shrink(
-                        sampled, global_sample, posterior.evidence_count, self.context_k
-                    )
+                # Unknown UPs/tags used to receive independent Beta(1,1) draws,
+                # which let cold-start randomness dominate the main rank.  Every
+                # feature now shrinks toward the run's global draw; contextual
+                # crosses shrink more strongly.  Explicit exploration slots below
+                # remain the sole source of proactive cold-start exploration.
+                sampled = context_shrink(
+                    sampled,
+                    global_sample,
+                    posterior.evidence_count,
+                    self.context_k if contextual else self.feature_k,
+                )
                 sample_cache[key] = sampled
             return sample_cache[key]
+
+        total_evidence = sum(
+            self._posterior(key).evidence_count
+            for key in sample_cache
+        ) + sum(
+            (raw.evidence_count if isinstance(raw, Posterior) else float(raw.get("evidence_count", 0)))
+            for raw in self.posteriors.values()
+        )
+        base_weight = max(0.15, 0.35 - 0.20 * min(1.0, total_evidence / 200.0))
+        model_weight = 1.0 - base_weight
 
         count = max(1, len(candidates) - 1)
         output: list[Score] = []
@@ -233,40 +511,44 @@ class Recommender:
             official_position = int(candidate.get("official_position", official_index))
             base = clamp(1.0 - official_position / count)
             weighted_samples: list[tuple[float, float]] = []
-            unseen = 0
             for key, weight, contextual in video_features(candidate, at):
-                posterior = self._posterior(key)
-                unseen += int(posterior.evidence_count <= 0)
                 weighted_samples.append((feature_sample(key, contextual), weight))
             total_weight = sum(weight for _, weight in weighted_samples) or 1.0
             model = sum(value * weight for value, weight in weighted_samples) / total_weight
-            novelty = min(0.05, unseen * 0.005)
 
-            adjustment = 0.0
-            matched: list[str] = []
-            for preference in preferences:
-                if not preference.get("active", True) or preference.get("shadow", False):
-                    continue
-                confidence = float(preference.get("confidence", 0.0))
-                if confidence < 0.55:
-                    continue
-                confidence_factor = 1.0 if confidence >= 0.75 else 0.5
-                match = preference_matches(preference, candidate)
-                if not match:
-                    continue
-                sign = 1.0 if preference.get("polarity") == "positive" else -1.0
-                adjustment += (
-                    sign
-                    * match
-                    * float(preference.get("weight", 0.5))
-                    * confidence_factor
-                    * 0.15
-                )
-                matched.append(f"{preference.get('polarity')}:{preference.get('scope_value')}")
-            adjustment = max(-self.preference_cap, min(self.preference_cap, adjustment))
-            final = clamp(0.35 * base + 0.65 * model + novelty + adjustment)
+            adjustment, preference_matches_for_candidate = _preference_effects(
+                preferences, candidate, cap=self.preference_cap
+            )
+            matched = [
+                f"{preference.get('polarity')}:{preference.get('scope_value')}"
+                for preference, _ in preference_matches_for_candidate
+            ]
+            prior = quality_prior(candidate, at)
+            quality_adjustment = min(
+                self.quality_prior_cap,
+                max(0.0, (prior - 0.5) * 2.0 * self.quality_prior_cap),
+            )
+            final = clamp(
+                base_weight * base
+                + model_weight * model
+                + adjustment
+                + quality_adjustment
+                - float(candidate.get("_recency_penalty", 0))
+            )
             reason = "偏好命中 " + "、".join(matched[:2]) if matched else "统计兴趣与多样性"
-            output.append(Score(candidate, base, model, adjustment, final, False, reason))
+            if quality_adjustment >= 0.005:
+                reason += "；低权重质量先验"
+            output.append(
+                Score(
+                    candidate=candidate,
+                    base_score=base,
+                    model_score=model,
+                    preference_adjustment=adjustment,
+                    final_score=final,
+                    quality_adjustment=quality_adjustment,
+                    reason=reason,
+                )
+            )
         return output
 
     def rank(
@@ -414,3 +696,43 @@ def posterior_updates(
     yield "global", weight * bounded_reward, weight * (1.0 - bounded_reward)
     for key, _, _ in video_features(video, at):
         yield key, weight * bounded_reward, weight * (1.0 - bounded_reward)
+
+
+DEFAULT_POSTERIOR_HALF_LIFE_MS = 45 * 86_400_000
+
+
+def decay_factor(
+    elapsed_ms: float, half_life_ms: float = DEFAULT_POSTERIOR_HALF_LIFE_MS
+) -> float:
+    """Exponential evidence decay; a non-positive half-life disables it."""
+    if half_life_ms <= 0 or elapsed_ms <= 0:
+        return 1.0
+    return 0.5 ** (elapsed_ms / half_life_ms)
+
+
+POSITION_UPLIFT_CAP = 2.0
+POSITION_EXPLICIT_TYPES = frozenset({"LIKE", "DISLIKE", "LESS"})
+
+
+def examination_propensity(position: int | None) -> float:
+    """Estimated probability that a card at this display position was examined."""
+    if position is None:
+        return 1.0
+    return 1.0 / math.log2(max(0, int(position)) + 2)
+
+
+def position_weight_factor(event_type: str, position: int | None) -> float:
+    """Position-debias implicit evidence; deliberate acts need no correction.
+
+    A settled non-click deep in the feed may simply never have been seen, so
+    the weak negative is discounted by the examination propensity. Implicit
+    positives (watch outcomes) get a bounded inverse-propensity uplift: the
+    user had to pass more cards to reach them. Explicit LIKE/DISLIKE/LESS and
+    verified Bilibili interactions stay untouched.
+    """
+    if position is None or event_type in POSITION_EXPLICIT_TYPES:
+        return 1.0
+    propensity = examination_propensity(position)
+    if event_type == "WEAK_NEGATIVE_SETTLED":
+        return propensity
+    return min(1.0 / propensity, POSITION_UPLIFT_CAP)

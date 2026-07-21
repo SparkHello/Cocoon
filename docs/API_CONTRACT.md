@@ -14,9 +14,11 @@ All routes are same-origin JSON routes under `/api`. IDs are opaque strings. Tim
 }
 ```
 
-The response contains `run_id`, the actually selected `mode`, `algorithm_version`, `seed` and `candidates`. Each candidate contains a unique `impression_id`, `position`, `ranker`, a score explanation and a `video` object. Only this impression ID may be used for browser events. The normal UI always uses `auto`; explicit phase values exist for fixtures and controlled tests.
+The response contains `run_id`, the actually selected `mode`, `algorithm_version`, `seed`, `filter_status` and `candidates`. `filter_status` reports the always-on explicit-rule layer (`removed`, `remaining`, `matched`, `reordered`, backfill/shortfall counts and safe human-readable reasons). When semantic rules exist it also reports `semantic_state` (`available`, `partial` or `unavailable`) and batch-level classifier coverage. Unevaluated semantic hard exclusions fail closed; a bounded literal fallback remains available only to soft ordering rules. Each candidate contains a unique `impression_id`, `position`, `ranker`, a score explanation and a `video` object. Only this impression ID may be used for browser events. The normal UI always uses `auto`; explicit phase values exist for fixtures and controlled tests.
 
-`GET /api/feed-runs/{run_id}/candidates` returns the same run's persisted candidate snapshot, including any details that finished loading after the first response. It never starts a new recommendation run or changes impression IDs.
+Explicit, non-shadow preferences are applied before every phase, including `shadow`. The phase controls whether learned ranking is served; it does not disable a user's stated filtering policy. Hard filters are never silently relaxed. The provider may over-fetch a bounded candidate pool so filtered top positions can be backfilled.
+
+`GET /api/feed-runs/{run_id}/candidates` returns the same run's persisted, immutable feature snapshot. It never starts a new recommendation run or changes impression IDs. An existing run with no eligible candidates returns `200` with an empty list; only an unknown run ID returns `404`.
 
 `POST /api/candidates/manual` accepts `{"items":[{"bvid":"BV..."}]}` (or items with `url`) and makes normalized candidates available to subsequent feed runs. The convenience shape `{"input":"BV...\nhttps://..."}` is also accepted.
 
@@ -38,7 +40,37 @@ The response contains `run_id`, the actually selected `mode`, `algorithm_version
 }
 ```
 
-Canonical browser types are `IMPRESSION`, `SERIOUS_IMPRESSION`, `CLICK`, `WATCH`, `LIKE`, `DISLIKE` and `LESS`. The older names `EXPOSURE`, `SERIOUS_EXPOSURE` and `DOWNRANK` are normalized for compatibility. `client_ts` accepts epoch milliseconds or ISO-8601. Reusing an `event_id` is idempotent; the response lists rejected event IDs without discarding accepted siblings.
+Canonical browser types are `IMPRESSION`, `SERIOUS_IMPRESSION`, `CLICK`, `WATCH`, `LIKE`, `COIN`, `FAVORITE`, `COMMENT`, `FOLLOW`, `TRIPLE`, `VOTE`, `DISLIKE` and `LESS`. The older names `EXPOSURE`, `SERIOUS_EXPOSURE`, `DOWNRANK`, `COLLECT`, `FAVOURITE` and `THREE_LINK` are normalized for compatibility. `client_ts` accepts epoch milliseconds or ISO-8601. Reusing an `event_id` is idempotent; the response lists rejected event IDs without discarding accepted siblings.
+
+An interaction that the user confirms happened on Bilibili carries provenance and state in metadata:
+
+```json
+{
+  "source": "bilibili",
+  "target": "video:BV...",
+  "delta": 1,
+  "verified": true,
+  "verification": "user_confirmed",
+  "dedupe_key": "bilibili:video:BV...:coin"
+}
+```
+
+`delta` is `1` for an active relationship and `-1` for a later revocation. A relationship uses the same `dedupe_key` in both directions, so identical-state retries do not add evidence while `+1/-1/+1` remains an auditable append-only transition. `FOLLOW` targets the candidate creator (`up:<mid>`); content interactions target the current candidate video. The server canonicalizes targets instead of trusting arbitrary client targets.
+
+`user_confirmed` means exactly that: Cocoon records a fact explicitly confirmed by the local user; it is not a claim that Bilibili's API verified the action. A future read adapter may use `verification: "provider"`. Unverified external interaction metadata is stored as a fact but cannot train the recommender. Existing Cocoon-native `LIKE`, `LESS` and `DISLIKE` buttons remain trusted local explicit feedback.
+
+The interaction projector treats `TRIPLE` as the combined like/coin/favorite state, prevents component double counting, caps total current evidence contributed by one source/target relationship across feed runs, and uses weaker evidence for comments and votes. A follow updates creator evidence rather than treating every tag on one video as strongly preferred. Revocations rebuild the projection from immutable facts; they are not converted into negative preference feedback.
+
+Each batch error includes `retryable`. Contract and target-validation rejections are permanent (`false`), while transient projection/runtime failures are retryable (`true`). The browser removes permanent failures from its offline queue and retains transient failures for a later flush.
+
+`POST /api/interactions/current` hydrates the reduced current state for 1–100
+videos. It accepts `{"bvids":["BV..."]}` and returns
+`{"items":[{"bvid":"BV...","active":["TRIPLE","FOLLOW"]}]}` in request
+order. `active` contains verified Bilibili state only: revoked facts are absent,
+`TRIPLE` replaces its component actions, and `FOLLOW` is included for every
+requested video whose uploader matches the active follow state.
+
+`POST /api/interactions/current` accepts `{"bvids":["BV..."]}` (at most 100 unique valid IDs) and returns the reduced active, trusted Bilibili interaction state for each requested video. Component actions hidden by an active `TRIPLE`, revoked states and duplicate reports are already reduced; an active uploader follow is included as `FOLLOW` on every requested video by that uploader. The feed uses this bounded read to restore badges after refresh and overlays locally queued offline transitions until they are acknowledged.
 
 A `WATCH` event may be user-self-reported from a clicked card (finished / half / barely watched). Its metadata must carry `watch_seconds` and `duration` in seconds; the browser marks the origin with `self_report`. This keeps attributable watch observations available while the experimental Bilibili history sync stays disabled.
 

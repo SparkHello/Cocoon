@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -104,6 +104,14 @@ CREATE TABLE IF NOT EXISTS interaction_events (
     impression_id TEXT NOT NULL REFERENCES run_candidates(impression_id),
     event_type TEXT NOT NULL,
     occurred_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'unverified_client',
+    target TEXT NOT NULL DEFAULT '',
+    delta INTEGER NOT NULL DEFAULT 1 CHECK(delta IN (-1, 1)),
+    verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0, 1)),
+    verification TEXT NOT NULL DEFAULT 'unverified',
+    dedupe_key TEXT,
+    ingest_seq INTEGER,
+    ingested_at INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_interactions_impression
@@ -339,14 +347,84 @@ class Database:
             self._connection.execute("DROP TABLE preferences_current")
 
     def _ensure_runtime_columns(self) -> None:
-        columns = {
+        impression_columns = {
             row[1] for row in self._connection.execute("PRAGMA table_info(impressions)").fetchall()
         }
         for column in ("weak_negative_applied", "weak_click_applied"):
-            if column not in columns:
+            if column not in impression_columns:
                 self._connection.execute(
                     f"ALTER TABLE impressions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 )
+
+        interaction_columns = {
+            row[1]
+            for row in self._connection.execute(
+                "PRAGMA table_info(interaction_events)"
+            ).fetchall()
+        }
+        additions = {
+            "source": "TEXT NOT NULL DEFAULT 'legacy_client'",
+            "target": "TEXT NOT NULL DEFAULT ''",
+            "delta": "INTEGER NOT NULL DEFAULT 1",
+            "verified": "INTEGER NOT NULL DEFAULT 0",
+            "verification": "TEXT NOT NULL DEFAULT 'unverified'",
+            "dedupe_key": "TEXT",
+            "ingest_seq": "INTEGER",
+            "ingested_at": "INTEGER NOT NULL DEFAULT 0",
+        }
+        provenance_columns = {
+            "source", "target", "delta", "verified", "verification", "dedupe_key", "ingested_at"
+        }
+        migrating_legacy_interactions = any(
+            column not in interaction_columns for column in provenance_columns
+        )
+        for column, definition in additions.items():
+            if column not in interaction_columns:
+                self._connection.execute(
+                    f"ALTER TABLE interaction_events ADD COLUMN {column} {definition}"
+                )
+
+        if migrating_legacy_interactions:
+            # Only facts that actually predate the provenance columns inherit the
+            # former local-feedback semantics. Re-running initialize on a v5 DB
+            # must never upgrade a newly written unverified row to trusted.
+            self._connection.execute(
+                "UPDATE interaction_events SET source=CASE "
+                "WHEN event_type IN ('LIKE','DISLIKE','LESS') THEN 'local_explicit' "
+                "WHEN event_type='WATCH' THEN 'client_watch' "
+                "WHEN event_type LIKE 'WEAK_%' THEN 'system' ELSE 'legacy_client' END "
+                "WHERE source='legacy_client'"
+            )
+            self._connection.execute(
+                "UPDATE interaction_events SET verified=1,verification='local_explicit' "
+                "WHERE source='local_explicit' AND verification='unverified'"
+            )
+            self._connection.execute(
+                "UPDATE interaction_events SET target=COALESCE(("
+                "SELECT 'video:' || r.bvid FROM run_candidates r "
+                "WHERE r.impression_id=interaction_events.impression_id), '') "
+                "WHERE target=''"
+            )
+            self._connection.execute(
+                "UPDATE interaction_events SET ingested_at=occurred_at WHERE ingested_at=0"
+            )
+        # v6 freezes the causal append order explicitly. rowid is used exactly
+        # once during migration; replay never depends on it afterward.
+        self._connection.execute(
+            "UPDATE interaction_events SET ingest_seq=rowid WHERE ingest_seq IS NULL"
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interactions_dedupe "
+            "ON interaction_events(dedupe_key) WHERE dedupe_key IS NOT NULL"
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interactions_verified_type "
+            "ON interaction_events(verified,event_type,occurred_at)"
+        )
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_interactions_ingest_seq "
+            "ON interaction_events(ingest_seq) WHERE ingest_seq IS NOT NULL"
+        )
 
     def _migrate_legacy_preference_events(self) -> None:
         exists = self._connection.execute(
