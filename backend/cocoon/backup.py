@@ -53,6 +53,25 @@ class BackupService:
         finally:
             connection.close()
 
+    def _copy_database(self, temporary: Path) -> None:
+        if self.db.path == ":memory:":
+            # In-memory databases can only be copied through their own
+            # connection, which requires the serving lock (test-only path).
+            with self.db.lock:
+                self.db.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                self.db.connection.execute("VACUUM INTO ?", (str(temporary),))
+            return
+        # A dedicated connection copies a file database without holding the
+        # serving lock: in WAL mode a reader never blocks writers, so request
+        # handlers keep running for the whole duration of the nightly backup.
+        source = sqlite3.connect(self.db.path, timeout=30, isolation_level=None)
+        try:
+            source.execute("PRAGMA busy_timeout=30000")
+            source.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            source.execute("VACUUM INTO ?", (str(temporary),))
+        finally:
+            source.close()
+
     def create_backup(self, kind: str = "daily") -> dict[str, Any]:
         if kind not in {"daily", "monthly", "manual"}:
             raise ValueError("kind must be daily, monthly, or manual")
@@ -69,9 +88,7 @@ class BackupService:
         if final.exists():
             raise BackupError("refusing to overwrite an existing backup")
         try:
-            with self.db.lock:
-                self.db.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                self.db.connection.execute("VACUUM INTO ?", (str(temporary),))
+            self._copy_database(temporary)
             if not self._integrity(temporary):
                 raise BackupError("backup integrity check failed")
             temporary.replace(final)
@@ -125,21 +142,34 @@ class BackupService:
         self,
         daily_keep: int = 30,
         monthly_keep: int = 12,
+        manual_keep: int = 10,
         *,
         protected: Path | None = None,
     ) -> None:
-        for kind, keep in (("daily", daily_keep), ("monthly", monthly_keep)):
+        for kind, keep in (
+            ("daily", daily_keep),
+            ("monthly", monthly_keep),
+            ("manual", manual_keep),
+        ):
             keep = max(1, keep)
             rows = self.db.fetch_all(
-                "SELECT path FROM backups WHERE kind=? AND integrity_ok=1 "
+                "SELECT id,path FROM backups WHERE kind=? AND integrity_ok=1 "
                 "ORDER BY created_at DESC,rowid DESC",
                 (kind,),
             )
             for row in rows[keep:]:
                 resolved = Path(row["path"]).resolve()
-                if resolved.parent == self.backup_dir and resolved != protected:
-                    if resolved.exists():
-                        resolved.unlink()
+                if resolved.parent != self.backup_dir or resolved == protected:
+                    continue
+                if resolved.exists():
+                    resolved.unlink()
+                self.db.execute("DELETE FROM backups WHERE id=?", (row["id"],))
+        # Failed-backup registry rows are diagnostics, not archives; keep a
+        # month of them so a persistently failing job cannot grow the table.
+        self.db.execute(
+            "DELETE FROM backups WHERE integrity_ok=0 AND created_at<?",
+            (now_ms() - 30 * 86_400_000,),
+        )
 
     def ensure_monthly_backup(self) -> dict[str, Any] | None:
         now = datetime.now(SHANGHAI)

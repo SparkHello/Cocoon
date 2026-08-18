@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -105,3 +106,38 @@ def test_retention_uses_creation_order_not_mutable_file_mtime(
 
     assert Path(second["path"]).is_file()
     assert not Path(first["path"]).exists()
+
+
+def test_backup_copy_does_not_block_serving_writes(
+    backup_service: BackupService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Simulate a slow copy: while it runs, request-path writes must still
+    # succeed because the backup runs on its own connection instead of
+    # holding the serving lock.
+    original = backup_service._copy_database
+
+    def slow_copy(temporary: Path) -> None:
+        time.sleep(0.3)
+        original(temporary)
+
+    monkeypatch.setattr(backup_service, "_copy_database", slow_copy)
+
+    outcome: dict[str, object] = {}
+
+    def run_backup() -> None:
+        outcome["result"] = backup_service.create_backup("daily")
+
+    worker = threading.Thread(target=run_backup)
+    started = time.monotonic()
+    worker.start()
+    time.sleep(0.05)
+    backup_service.db.execute(
+        "UPDATE app_settings SET value_json=?, updated_at=? WHERE key=?",
+        ('"during-backup"', 3, "fixture"),
+    )
+    write_elapsed = time.monotonic() - started
+    worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert write_elapsed < 0.3
+    assert backup_service.restore_check(outcome["result"]["path"]) is True

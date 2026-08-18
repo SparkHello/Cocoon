@@ -28,15 +28,19 @@ The provider uses a single in-flight request and a conservative server-side inte
 
 ## Backup
 
-At 03:30 Asia/Shanghai the service creates a unique `.partial` SQLite backup with `VACUUM INTO`, runs `PRAGMA integrity_check` against the result, then atomically renames it. The default target is `D:\\CocoonBackups`, which is expected to be on a separate physical disk.
+At 03:30 Asia/Shanghai the service copies the database with `VACUUM INTO` over a dedicated second connection — in WAL mode the copy never takes the serving lock, so requests keep running during the backup. The result is written as a hidden `.tmp.sqlite3` file, verified with `PRAGMA integrity_check`, then atomically renamed. The default target is `D:\CocoonBackups` on Windows, which is expected to be on a separate physical disk; on other platforms the default is `data/backups` (same disk as the database), so set `COCOON_BACKUP_DIR` to a different volume there.
 
 Retention:
 
 - 30 daily backups.
 - 12 monthly backups.
+- 10 manual backups.
 - A monthly read-only restore check.
+- Pruned backup registry rows and failed-backup diagnostics older than 30 days are removed with the files.
 
 The service never silently deletes the last known-good backup. Low space, failed integrity checks and missed backup schedules appear in `/api/system/health`.
+
+A daily retention job (20 minutes after the backup) bounds database growth: expired `candidate_cache` rows (manual imports never expire), completed `pending_history_checks` after 7 days, `candidate_filter_events` and `provider_failures` after 90 days, and the bulky posterior/candidate snapshots inside `feed_runs.metadata_json` after 90 days. Immutable fact tables are never pruned.
 
 ## Rollback semantics
 

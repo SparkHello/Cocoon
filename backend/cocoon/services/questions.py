@@ -330,11 +330,24 @@ class QuestionService:
             "skipped_impression_ids": [item["impression_id"] for item in skipped],
             "reward": latest_reward, "differences": differences,
         }
-        self.db.execute(
+        insert_sql = (
             "INSERT INTO questions(id,scope_key,trigger_json,question,options_json,status,created_at) "
-            "VALUES(?,?,?,?,?,'pending',?)",
-            (question_id, scope_key, json_dumps(trigger), generated["question"], json_dumps(generated["options"]), timestamp),
+            "VALUES(?,?,?,?,?,'pending',?)"
         )
+        with self.db.transaction() as connection:
+            # Re-check the 30-day duplicate window inside the write
+            # transaction: the earlier check raced with concurrent queueing
+            # across the LLM awaits above.
+            duplicate = connection.execute(
+                "SELECT 1 FROM questions WHERE scope_key=? AND created_at>=? LIMIT 1",
+                (scope_key, timestamp - 30 * 86_400_000),
+            ).fetchone()
+            if duplicate:
+                return None
+            connection.execute(
+                insert_sql,
+                (question_id, scope_key, json_dumps(trigger), generated["question"], json_dumps(generated["options"]), timestamp),
+            )
         return {"id": question_id, "scope_key": scope_key, "question": generated["question"]}
 
     def next(self) -> dict[str, Any] | None:
@@ -490,6 +503,32 @@ class QuestionService:
                 actions = self.fallback.parse_instruction(answer).actions
         timestamp = now_ms()
         with self.db.transaction() as connection:
+            # The status check above races with concurrent answers across the
+            # LLM await; claim the question atomically inside the write
+            # transaction so a double-answer cannot double-apply preferences.
+            claimed = connection.execute(
+                "UPDATE questions SET status='answered',answer_json=?,answered_at=? "
+                "WHERE id=? AND status IN ('pending','asked')",
+                (
+                    json_dumps({"answer": answer, "option_id": option_id}),
+                    timestamp,
+                    question_id,
+                ),
+            )
+            if claimed.rowcount != 1:
+                current = connection.execute(
+                    "SELECT status,extracted_json FROM questions WHERE id=?",
+                    (question_id,),
+                ).fetchone()
+                if current is None:
+                    raise KeyError(question_id)
+                if current["status"] == "answered":
+                    return {
+                        "question_id": question_id,
+                        "status": "answered",
+                        "preference_ids": json_loads(current["extracted_json"], []),
+                    }
+                raise ValueError("question is no longer answerable")
             if preference_event:
                 preference_id, event_type, event_payload = preference_event
                 self.preferences.append_in_transaction(
@@ -513,11 +552,8 @@ class QuestionService:
             else:
                 ids = []
             connection.execute(
-                "UPDATE questions SET status='answered',answer_json=?,extracted_json=?,answered_at=? WHERE id=?",
-                (
-                    json_dumps({"answer": answer, "option_id": option_id}),
-                    json_dumps(ids), timestamp, question_id,
-                ),
+                "UPDATE questions SET extracted_json=? WHERE id=?",
+                (json_dumps(ids), question_id),
             )
             connection.execute(
                 "INSERT INTO question_events(id,question_id,event_type,occurred_at,payload_json) "

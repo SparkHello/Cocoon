@@ -34,4 +34,6 @@
 - Feed creation timeboxes the experimental provider (7 seconds) and semantic classification (5 seconds), leaving enough browser-request budget to commit the run and one-shot preference consumption together. A slow provider falls back locally; a slow hard-semantic classifier fails closed.
 - Bili schema mismatch or authentication failure: provider is suspended; cached/manual candidates remain available.
 - `-352` or `-412`: immediate 24-hour pause; three occurrences within seven days disable the adapter.
-- Backup failure never blocks serving, but is surfaced prominently in health state.
+- Verified interaction state changes update feature posteriors incrementally (the decayed aggregate is linear, so revocations apply the exact negative of the original evidence); the full replay rebuild only runs at startup and after uploader-identity enrichment.
+- The nightly backup copies the database over a dedicated second connection (WAL readers never block writers), so serving continues during the copy; backup failure never blocks serving, but is surfaced prominently in health state.
+- A daily retention job deletes expired `candidate_cache` rows, completed history checks, diagnostics older than 90 days, and strips the bulky snapshots from `feed_runs` metadata older than 90 days (the compact audit skeleton remains). Immutable fact ledgers are never pruned.

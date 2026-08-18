@@ -499,6 +499,18 @@ class EventService:
                 + weight * (1.0 - bounded) * new_factor
             )
             evidence_count = float(row["evidence_count"]) * old_factor + weight * new_factor
+        if (
+            abs(alpha - 1.0) < 1e-9
+            and abs(beta - 1.0) < 1e-9
+            and abs(evidence_count) < 1e-9
+        ):
+            # Exact cancellation (incremental revoke of verified evidence)
+            # returns the row to the (1,1) prior; drop it so the projection
+            # stays identical to a full replay, which never stores bare priors.
+            connection.execute(
+                "DELETE FROM feature_posteriors WHERE feature_key=?", (key,)
+            )
+            return
         connection.execute(
             "INSERT INTO feature_posteriors(feature_key,alpha,beta,evidence_count,updated_at) "
             "VALUES(?,?,?,?,?) ON CONFLICT(feature_key) DO UPDATE SET "
@@ -541,6 +553,20 @@ class EventService:
             "JOIN videos v ON v.bvid=r.bvid "
             f"WHERE e.event_type IN ({placeholders})"
         )
+        if entity is not None:
+            # Only rows from the same source can join this logical entity.
+            sql += " AND e.source=?"
+            parameters.append(entity[0])
+            if entity[1].startswith("up:"):
+                # Follows need name→mid identity inference across rows; they
+                # are rare, so scanning all of this source's FOLLOW rows (plus
+                # any row already carrying the canonical target) is cheap.
+                sql += " AND (e.event_type='FOLLOW' OR e.target=?)"
+                parameters.append(entity[1])
+            else:
+                # Non-follow training targets are exactly the raw stored target.
+                sql += " AND e.target=?"
+                parameters.append(entity[1])
         sql += " ORDER BY e.ingest_seq"
         rows = [dict(row) for row in connection.execute(sql, parameters).fetchall()]
 
@@ -708,6 +734,56 @@ class EventService:
         if appended:
             self.preferences.rebuild_in_transaction(connection)
         return appended
+
+    def _apply_verified_delta_in_transaction(
+        self,
+        connection: Any,
+        video: Mapping[str, Any],
+        before: Sequence[TrainingSignal],
+        after: Sequence[TrainingSignal],
+    ) -> None:
+        # The decayed aggregate maintained by _posterior_upsert is linear in
+        # each evidence term, so cancelling a previously applied signal is
+        # exactly its negative at the original occurred_at (decay composes;
+        # replay converges to the same values). Applying only the before/after
+        # delta keeps ingest O(entity) instead of replaying the full behavior
+        # history on every verified interaction. rebuild_posteriors() remains
+        # the authoritative full replay used at startup.
+        def _unchanged(
+            old: TrainingSignal | None, new: TrainingSignal | None
+        ) -> bool:
+            return (
+                old is not None
+                and new is not None
+                and old.reward == new.reward
+                and old.weight == new.weight
+                and old.scope == new.scope
+            )
+
+        before_by_id = {signal.evidence_id: signal for signal in before}
+        after_by_id = {signal.evidence_id: signal for signal in after}
+        for evidence_id, old_signal in before_by_id.items():
+            if _unchanged(old_signal, after_by_id.get(evidence_id)):
+                continue
+            self.update_posteriors_in_transaction(
+                connection,
+                video,
+                old_signal.reward,
+                -old_signal.weight,
+                old_signal.occurred_at,
+                scope=old_signal.scope,
+            )
+        for evidence_id, new_signal in after_by_id.items():
+            if _unchanged(before_by_id.get(evidence_id), new_signal):
+                continue
+            self.update_posteriors_in_transaction(
+                connection,
+                video,
+                new_signal.reward,
+                new_signal.weight,
+                new_signal.occurred_at,
+                scope=new_signal.scope,
+            )
 
     def _rebuild_posteriors_in_transaction(self, connection: Any) -> int:
         connection.execute("DELETE FROM feature_posteriors")
@@ -989,7 +1065,9 @@ class EventService:
                             after_signals = self._effective_verified_signals(
                                 connection, entity
                             ).get(entity, (video, []))[1]
-                            self._rebuild_posteriors_in_transaction(connection)
+                            self._apply_verified_delta_in_transaction(
+                                connection, video, before_signals, after_signals
+                            )
                             self._sync_verified_preference_evidence(
                                 connection,
                                 video,

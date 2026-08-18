@@ -26,6 +26,7 @@ from .services import (
     InstructionService,
     MetricsService,
     QuestionService,
+    RetentionService,
 )
 from .util import json_loads
 
@@ -46,6 +47,7 @@ class AppServices:
     questions: QuestionService
     metrics: MetricsService
     backup: BackupService
+    retention: RetentionService
 
 
 def create_app(settings: Settings | None = None, database: Database | None = None) -> FastAPI:
@@ -91,6 +93,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         questions=questions,
         metrics=MetricsService(db),
         backup=BackupService(db, settings.backup_dir),
+        retention=RetentionService(db),
     )
     scheduler = AsyncIOScheduler(timezone=SHANGHAI)
 
@@ -145,6 +148,16 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             "interval",
             minutes=15,
             id="delayed-feedback-settlement",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        scheduler.add_job(
+            services.retention.run,
+            "cron",
+            hour=settings.backup_hour,
+            minute=min(59, settings.backup_minute + 20),
+            id="daily-retention",
             replace_existing=True,
             coalesce=True,
             max_instances=1,
