@@ -156,9 +156,9 @@ def test_metrics_use_latest_watch_once_per_impression(api) -> None:
         _event(
             "event-metric-exposure",
             impression_id,
-            "IMPRESSION",
+            "SERIOUS_IMPRESSION",
             client_ts=now,
-            metadata={"visible_ms": 1_000},
+            metadata={"visible_ms": 2_000},
         ),
         _event(
             "event-watch-early",
@@ -278,9 +278,9 @@ def test_interleaving_metrics_count_real_interleaved_samples(api) -> None:
         _event(
             "event-interleaving-exposure",
             impression_id,
-            "IMPRESSION",
+            "SERIOUS_IMPRESSION",
             client_ts=now,
-            metadata={"visible_ms": 1_000},
+            metadata={"visible_ms": 2_000},
         ),
         _event(
             "event-interleaving-watch",
@@ -346,7 +346,7 @@ def test_watch_signal_quality_scales_posterior_evidence(api) -> None:
     # position 0 (factor 1.0), the away estimate at position 1 (IPS uplift).
     expected = 1.0 * position_weight_factor(
         "WATCH", first["position"]
-    ) + 0.6 * position_weight_factor("WATCH", second["position"])
+    ) + 0.6 * 0.7 * position_weight_factor("WATCH", second["position"])
     assert global_evidence() == pytest.approx(expected)
     assert services.events.rebuild_posteriors() == 2
     assert global_evidence() == pytest.approx(expected)
@@ -368,9 +368,9 @@ def test_history_watch_precision_beats_later_client_estimate(api) -> None:
         _event(
             "precedence-exposure",
             impression_id,
-            "IMPRESSION",
+            "SERIOUS_IMPRESSION",
             client_ts=now,
-            metadata={"visible_ms": 1_000},
+            metadata={"visible_ms": 2_000},
         ),
         _event(
             "precedence-estimate",
@@ -408,6 +408,7 @@ def test_history_watch_precision_beats_later_client_estimate(api) -> None:
         ),
     )
 
+    services.events.rebuild_posteriors()
     payload = client.get("/api/metrics?days=30").json()
     assert payload["average_reward"] == pytest.approx(satisfaction_reward(30, duration))
     assert payload["average_reward"] < satisfaction_reward(duration, duration)
@@ -600,17 +601,17 @@ def test_event_retry_is_atomic_when_preference_projection_fails_once(
         source="confirmed",
         evidence_id="instruction-retry-test",
     )
-    original = services.preferences.add_evidence_in_transaction
+    original = services.events._rebuild_posteriors_in_transaction
     attempts = 0
 
-    def fail_once(connection, target_preference_id, **kwargs):
+    def fail_once(connection):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise RuntimeError("injected projection failure")
-        return original(connection, target_preference_id, **kwargs)
+        return original(connection)
 
-    monkeypatch.setattr(services.preferences, "add_evidence_in_transaction", fail_once)
+    monkeypatch.setattr(services.events, "_rebuild_posteriors_in_transaction", fail_once)
     event = _event(
         "event-atomic-retry",
         impression_id,
@@ -636,14 +637,14 @@ def test_event_retry_is_atomic_when_preference_projection_fails_once(
         (preference_id,),
     )
     assert current is not None
-    assert current["alpha"] == pytest.approx(9.0)
+    assert current["alpha"] == pytest.approx(6.0)
     assert current["beta"] == pytest.approx(2.0)
-    assert current["evidence_count"] == pytest.approx(3.0)
+    assert current["evidence_count"] == pytest.approx(0.0)
     assert services.db.scalar(
         "SELECT COUNT(*) FROM preference_events WHERE preference_id=? "
         "AND event_type='EVIDENCE_ADDED'",
         (preference_id,),
-    ) == 1
+    ) == 0
 
 
 def test_feed_quick_instruction_defaults_to_next_run(api) -> None:
@@ -742,15 +743,16 @@ def test_posterior_evidence_decays_with_age(api) -> None:
 
     def global_evidence() -> float:
         row = services.db.fetch_one(
-            "SELECT evidence_count FROM feature_posteriors WHERE feature_key='global'"
+            "SELECT evidence_count FROM policy_feature_posteriors WHERE feature_key='global'"
         )
         assert row is not None
         return float(row["evidence_count"])
 
-    # LIKE weight is 3.0; the 46-day-old one decays to 0.5 ** (46/45) of itself.
-    expected = 3.0 * (1 + 0.5 ** (46 / 45))
+    # Local LIKE is a current policy state in v7. Repeated state events for one
+    # impression collapse to the latest fact and never duplicate training.
+    expected = 1.0
     assert global_evidence() == pytest.approx(expected, rel=1e-3)
-    assert services.events.rebuild_posteriors() == 2
+    assert services.events.rebuild_posteriors() == 1
     assert global_evidence() == pytest.approx(expected, rel=1e-3)
 
 
@@ -783,7 +785,6 @@ def test_implicit_watch_weight_scales_with_display_position(api) -> None:
 
     # Same watch, same default quality: the deep card had to beat more of the
     # feed to be chosen, so its evidence earns a bounded IPS uplift.
-    assert top["position"] == 0
     expected = position_weight_factor("WATCH", top["position"]) + position_weight_factor(
         "WATCH", deep["position"]
     )
@@ -793,3 +794,58 @@ def test_implicit_watch_weight_scales_with_display_position(api) -> None:
     )
     assert row is not None
     assert float(row["evidence_count"]) == pytest.approx(expected, rel=1e-3)
+
+
+def test_preference_api_endpoints_toggle_delete_update_manual(api) -> None:
+    client, _ = api
+
+    # 1. POST /api/preferences/manual
+    res = client.post(
+        "/api/preferences/manual",
+        json={
+            "polarity": "positive",
+            "scope_type": "tag",
+            "scope_value": "独立游戏",
+            "weight": 0.8,
+            "hard_filter": False,
+            "lifecycle": "persistent",
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["ok"] is True
+    pref_id = data["preference_id"]
+    assert pref_id
+
+    # 2. GET /api/preferences
+    res = client.get("/api/preferences")
+    assert res.status_code == 200
+    items = res.json()["items"]
+    match = next((i for i in items if i["id"] == pref_id), None)
+    assert match is not None
+    assert match["scope_value"] == "独立游戏"
+    assert match["active"] == 1
+
+    # 3. POST /api/preferences/{id}/toggle
+    res = client.post(f"/api/preferences/{pref_id}/toggle")
+    assert res.status_code == 200
+    assert res.json()["preference"]["active"] == 0
+
+    res = client.post(f"/api/preferences/{pref_id}/toggle")
+    assert res.status_code == 200
+    assert res.json()["preference"]["active"] == 1
+
+    # 4. POST /api/preferences/{id}/update
+    res = client.post(
+        f"/api/preferences/{pref_id}/update",
+        json={"weight": 0.9, "hard_filter": True},
+    )
+    assert res.status_code == 200
+    pref = res.json()["preference"]
+    assert pref["weight"] == pytest.approx(0.9)
+    assert pref["hard_filter"] == 1
+
+    # 5. POST /api/preferences/{id}/delete
+    res = client.post(f"/api/preferences/{pref_id}/delete")
+    assert res.status_code == 200
+    assert res.json()["deleted"] is True

@@ -38,6 +38,8 @@ QUESTION_TRIGGER_INTERACTIONS = frozenset(
     {EventType.FAVORITE, EventType.FOLLOW, EventType.TRIPLE}
 )
 MAX_VERIFIED_WEIGHT_PER_IMPRESSION = 4.0
+SATISFACTION_REWARDS = {"worth": 1.0, "neutral": 0.5, "not_worth": 0.0}
+POLICY_DIRECTIONS = frozenset({"more", "less", "block", "clear"})
 INTERACTION_DISPLAY_ORDER = (
     EventType.LIKE,
     EventType.COIN,
@@ -227,9 +229,12 @@ class EventService:
             else:
                 dedupe_key = reported_dedupe_key
         else:
-            source = raw_source or (
-                "client_watch" if event.event_type == EventType.WATCH else "client"
-            )
+            default_sources = {
+                EventType.WATCH: "client_watch",
+                EventType.SATISFACTION: "direct_satisfaction",
+                EventType.POLICY_FEEDBACK: "local_policy",
+            }
+            source = raw_source or default_sources.get(event.event_type, "client")
             target = self._video_target(video)
             delta = 1
             verified = False
@@ -263,6 +268,34 @@ class EventService:
             external=external,
             qualified=qualified,
         )
+
+    @staticmethod
+    def _validate_feedback_metadata(connection: Any, event: ClientEvent) -> None:
+        if event.event_type == EventType.SATISFACTION:
+            rating = str(event.metadata.get("rating") or "").strip().casefold()
+            if rating not in SATISFACTION_REWARDS:
+                raise ValueError("SATISFACTION rating must be worth, neutral or not_worth")
+        elif event.event_type == EventType.POLICY_FEEDBACK:
+            direction = str(event.metadata.get("direction") or "").strip().casefold()
+            if direction not in POLICY_DIRECTIONS:
+                raise ValueError("POLICY_FEEDBACK direction must be more, less, block or clear")
+        elif (
+            event.event_type == EventType.WATCH
+            and str(event.metadata.get("self_report") or "").casefold() == "correction"
+        ):
+            supersedes = str(event.metadata.get("supersedes") or "").strip()
+            if not supersedes:
+                raise ValueError("WATCH correction requires supersedes")
+            replaced = connection.execute(
+                "SELECT impression_id,event_type FROM interaction_events WHERE id=?",
+                (supersedes,),
+            ).fetchone()
+            if (
+                not replaced
+                or replaced["event_type"] != EventType.WATCH.value
+                or replaced["impression_id"] != event.impression_id
+            ):
+                raise ValueError("WATCH correction must supersede a WATCH from this impression")
 
     @staticmethod
     def _row_is_qualified(row: Mapping[str, Any]) -> bool:
@@ -465,6 +498,8 @@ class EventService:
         reward: float,
         weight: float,
         occurred_at: int,
+        *,
+        table: str = "feature_posteriors",
     ) -> None:
         # Exponential decay is composable, so the aggregate is always stored
         # as-of the latest evidence time: newer evidence decays the stored
@@ -472,8 +507,10 @@ class EventService:
         # itself. The (1,1) prior never decays. Replay and incremental updates
         # therefore converge to the same values regardless of arrival order.
         bounded = clamp(reward)
+        if table not in {"feature_posteriors", "policy_feature_posteriors"}:
+            raise ValueError("invalid posterior table")
         row = connection.execute(
-            "SELECT alpha,beta,evidence_count,updated_at FROM feature_posteriors "
+            f"SELECT alpha,beta,evidence_count,updated_at FROM {table} "
             "WHERE feature_key=?",
             (key,),
         ).fetchone()
@@ -508,11 +545,11 @@ class EventService:
             # returns the row to the (1,1) prior; drop it so the projection
             # stays identical to a full replay, which never stores bare priors.
             connection.execute(
-                "DELETE FROM feature_posteriors WHERE feature_key=?", (key,)
+                f"DELETE FROM {table} WHERE feature_key=?", (key,)
             )
             return
         connection.execute(
-            "INSERT INTO feature_posteriors(feature_key,alpha,beta,evidence_count,updated_at) "
+            f"INSERT INTO {table}(feature_key,alpha,beta,evidence_count,updated_at) "
             "VALUES(?,?,?,?,?) ON CONFLICT(feature_key) DO UPDATE SET "
             "alpha=excluded.alpha, beta=excluded.beta, "
             "evidence_count=excluded.evidence_count, updated_at=excluded.updated_at",
@@ -528,17 +565,30 @@ class EventService:
         occurred_at: int,
         *,
         scope: str = "video",
+        posterior_table: str = "feature_posteriors",
     ) -> None:
         if scope == "up":
             identity = video.get("up_mid") or video.get("up_name")
             if identity:
                 self._posterior_upsert(
-                    connection, f"up:{identity}", reward, weight, occurred_at
+                    connection,
+                    f"up:{identity}",
+                    reward,
+                    weight,
+                    occurred_at,
+                    table=posterior_table,
                 )
             return
         at = datetime.fromtimestamp(occurred_at / 1000, SHANGHAI)
         for key, _alpha_delta, _beta_delta in posterior_updates(video, reward, weight, at):
-            self._posterior_upsert(connection, key, reward, weight, occurred_at)
+            self._posterior_upsert(
+                connection,
+                key,
+                reward,
+                weight,
+                occurred_at,
+                table=posterior_table,
+            )
 
     def _effective_verified_signals(
         self, connection: Any, entity: tuple[str, str] | None = None
@@ -785,32 +835,255 @@ class EventService:
                 scope=new_signal.scope,
             )
 
-    def _rebuild_posteriors_in_transaction(self, connection: Any) -> int:
-        connection.execute("DELETE FROM feature_posteriors")
-        rebuilt = 0
-        interactions = connection.execute(
-            "SELECT e.ingest_seq AS interaction_seq,e.*,r.bvid AS candidate_bvid,"
-            "r.position AS candidate_position,r.payload_json AS candidate_payload_json,v.* "
-            "FROM interaction_events e "
-            "JOIN run_candidates r ON r.impression_id=e.impression_id "
-            "JOIN videos v ON v.bvid=r.bvid "
-            "ORDER BY e.ingest_seq"
+    @staticmethod
+    def _watch_source(row: Mapping[str, Any]) -> tuple[int, str, float, bool]:
+        metadata = json_loads(row.get("raw_json"), {})
+        self_report = str(metadata.get("self_report") or "").strip().casefold()
+        source_id = str(row.get("source_observation_id") or "").casefold()
+        estimate_ambiguous = bool(
+            metadata.get("estimate_ambiguous") or metadata.get("ambiguous_estimate")
+        )
+        if self_report in {"correction", "manual", "self_report"}:
+            return 400, "correction", 1.0, False
+        if source_id.startswith("history:"):
+            return 300, "history", 1.0, bool(row.get("ambiguous"))
+        if self_report == "auto_away" or source_id.startswith("auto:"):
+            quality = clamp(
+                float(metadata.get("signal_quality", 0.315 if estimate_ambiguous else 0.42))
+            )
+            return 200, "auto_away", quality, estimate_ambiguous
+        return 100, "legacy_client", clamp(float(metadata.get("signal_quality", 1.0))), False
+
+    def _refresh_v7_projections_in_transaction(self, connection: Any) -> set[str]:
+        old_outcomes = {
+            str(row["impression_id"]): tuple(row)
+            for row in connection.execute(
+                "SELECT impression_id,watch_observation_id,satisfaction_event_id,watch_source,"
+                "watch_seconds,duration_seconds,watch_reward,satisfaction_rating,"
+                "satisfaction_reward,effective_reward,training_weight,attribution_confidence,"
+                "signal_quality,source_priority,ambiguous,occurred_at "
+                "FROM effective_outcomes ORDER BY impression_id"
+            ).fetchall()
+        }
+        watch_by_impression: dict[str, dict[str, Any]] = {}
+        watch_sort: dict[str, tuple[int, int, str]] = {}
+        watch_rows = connection.execute(
+            "SELECT w.*,r.position AS candidate_position FROM watch_observations w "
+            "JOIN run_candidates r ON r.impression_id=w.impression_id "
+            "WHERE w.impression_id IS NOT NULL AND w.ambiguous=0"
         ).fetchall()
-        for raw in interactions:
+        for raw in watch_rows:
             row = dict(raw)
-            signal = self._stored_signal(row)
-            if not signal:
+            priority, source, quality, estimate_ambiguous = self._watch_source(row)
+            key = str(row["impression_id"])
+            sort_key = (priority, int(row["observed_at"]), str(row["id"]))
+            if sort_key <= watch_sort.get(key, (-1, -1, "")):
                 continue
+            row["_priority"] = priority
+            row["_source"] = source
+            row["_quality"] = quality
+            row["_estimate_ambiguous"] = estimate_ambiguous
+            watch_by_impression[key] = row
+            watch_sort[key] = sort_key
+
+        satisfaction_by_impression: dict[str, dict[str, Any]] = {}
+        satisfaction_rows = connection.execute(
+            "SELECT * FROM interaction_events WHERE event_type='SATISFACTION' "
+            "ORDER BY ingest_seq"
+        ).fetchall()
+        for raw in satisfaction_rows:
+            row = dict(raw)
+            metadata = json_loads(row.get("metadata_json"), {})
+            rating = str(metadata.get("rating") or "").strip().casefold()
+            if rating in SATISFACTION_REWARDS:
+                row["_rating"] = rating
+                satisfaction_by_impression[str(row["impression_id"])] = row
+
+        timestamp = now_ms()
+        connection.execute("DELETE FROM effective_outcomes")
+        new_outcomes: dict[str, tuple[Any, ...]] = {}
+        for impression_id in sorted(watch_by_impression.keys() | satisfaction_by_impression.keys()):
+            watch = watch_by_impression.get(impression_id)
+            satisfaction = satisfaction_by_impression.get(impression_id)
+            watch_seconds: int | None = None
+            duration: int | None = None
+            watch_reward: float | None = None
+            watch_source: str | None = None
+            watch_id: str | None = None
+            priority = 0
+            attribution_confidence = 1.0
+            signal_quality = 1.0
+            ambiguous = False
+            watch_occurred = 0
+            training_weight = 0.0
+            if watch:
+                duration = max(0, int(watch.get("duration") or 0))
+                raw_progress = int(watch.get("progress") or 0)
+                watch_seconds = duration if raw_progress == -1 else max(0, raw_progress)
+                watch_reward = satisfaction_reward(watch_seconds, duration)
+                watch_source = str(watch["_source"])
+                watch_id = str(watch["id"])
+                priority = int(watch["_priority"])
+                attribution_confidence = clamp(float(watch.get("attribution_confidence") or 0))
+                signal_quality = float(watch["_quality"])
+                ambiguous = bool(watch["_estimate_ambiguous"])
+                watch_occurred = int(watch["observed_at"])
+                if watch_source == "correction":
+                    training_weight = 1.0
+                elif watch_source == "history":
+                    training_weight = attribution_confidence * position_weight_factor(
+                        "WATCH", watch.get("candidate_position")
+                    )
+                else:
+                    training_weight = (
+                        signal_quality
+                        * attribution_confidence
+                        * position_weight_factor("WATCH", watch.get("candidate_position"))
+                    )
+            rating = str(satisfaction["_rating"]) if satisfaction else None
+            satisfaction_value = SATISFACTION_REWARDS[rating] if rating else None
+            effective_reward = (
+                satisfaction_value if satisfaction_value is not None else watch_reward
+            )
+            if effective_reward is None:
+                continue
+            if satisfaction:
+                training_weight = 3.0
+            occurred_at = int(satisfaction["occurred_at"]) if satisfaction else watch_occurred
+            values = (
+                impression_id,
+                watch_id,
+                str(satisfaction["id"]) if satisfaction else None,
+                watch_source,
+                watch_seconds,
+                duration,
+                watch_reward,
+                rating,
+                satisfaction_value,
+                effective_reward,
+                training_weight,
+                attribution_confidence,
+                signal_quality,
+                priority,
+                int(ambiguous),
+                occurred_at,
+                timestamp,
+            )
+            connection.execute(
+                "INSERT INTO effective_outcomes("
+                "impression_id,watch_observation_id,satisfaction_event_id,watch_source,"
+                "watch_seconds,duration_seconds,watch_reward,satisfaction_rating,"
+                "satisfaction_reward,effective_reward,training_weight,attribution_confidence,"
+                "signal_quality,source_priority,ambiguous,occurred_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                values,
+            )
+            new_outcomes[impression_id] = values[:-1]
+
+        connection.execute("DELETE FROM policy_feedback_current")
+        policy_latest: dict[str, tuple[dict[str, Any], str]] = {}
+        policy_rows = connection.execute(
+            "SELECT * FROM interaction_events WHERE event_type='POLICY_FEEDBACK' "
+            "OR (source='local_explicit' AND event_type IN ('LIKE','LESS','DISLIKE')) "
+            "ORDER BY ingest_seq"
+        ).fetchall()
+        legacy_directions = {"LIKE": "more", "LESS": "less", "DISLIKE": "block"}
+        for raw in policy_rows:
+            row = dict(raw)
+            metadata = json_loads(row.get("metadata_json"), {})
+            direction = (
+                str(metadata.get("direction") or "").strip().casefold()
+                if row["event_type"] == EventType.POLICY_FEEDBACK.value
+                else legacy_directions.get(str(row["event_type"]), "")
+            )
+            if direction in POLICY_DIRECTIONS:
+                policy_latest[str(row["impression_id"])] = (row, direction)
+        for impression_id, (row, direction) in policy_latest.items():
+            connection.execute(
+                "INSERT INTO policy_feedback_current"
+                "(impression_id,event_id,direction,occurred_at,updated_at) VALUES(?,?,?,?,?)",
+                (impression_id, row["id"], direction, row["occurred_at"], timestamp),
+            )
+
+        changed = set(old_outcomes) | set(new_outcomes)
+        return {
+            impression_id
+            for impression_id in changed
+            if old_outcomes.get(impression_id) != new_outcomes.get(impression_id)
+        }
+
+    def _sync_outcome_preference_evidence(
+        self, connection: Any, impression_ids: Sequence[str]
+    ) -> None:
+        if not impression_ids:
+            return
+        preferences = [
+            dict(row)
+            for row in connection.execute("SELECT * FROM preferences_current").fetchall()
+        ]
+        for preference in preferences:
+            preference["exceptions"] = json_loads(preference.get("exceptions_json"), [])
+        appended = False
+        for impression_id in impression_ids:
+            row = connection.execute(
+                "SELECT o.*,r.bvid AS candidate_bvid,r.payload_json AS candidate_payload_json,v.* "
+                "FROM run_candidates r JOIN videos v ON v.bvid=r.bvid "
+                "LEFT JOIN effective_outcomes o ON o.impression_id=r.impression_id "
+                "WHERE r.impression_id=?",
+                (impression_id,),
+            ).fetchone()
+            if not row:
+                continue
+            data = dict(row)
+            video = VideoRepository.from_run_row(data)
+            reward = float(data.get("effective_reward") or 0)
+            quality = float(data.get("training_weight") or 0)
+            signal_type = (
+                "SATISFACTION" if data.get("satisfaction_event_id") else "EFFECTIVE_WATCH"
+            )
+            for preference in preferences:
+                match = preference_matches(preference, video)
+                if not match:
+                    continue
+                self.preferences.set_verified_evidence_in_transaction(
+                    connection,
+                    preference["id"],
+                    reward=reward,
+                    match_strength=match,
+                    signal_quality=quality,
+                    evidence_id=f"effective:{impression_id}",
+                    signal_type=signal_type,
+                    signal_event_id=str(
+                        data.get("satisfaction_event_id")
+                        or data.get("watch_observation_id")
+                        or impression_id
+                    ),
+                )
+                appended = True
+        if appended:
+            self.preferences.rebuild_in_transaction(connection)
+
+    def _rebuild_posteriors_in_transaction(self, connection: Any) -> int:
+        changed = self._refresh_v7_projections_in_transaction(connection)
+        self._sync_outcome_preference_evidence(connection, sorted(changed))
+        connection.execute("DELETE FROM feature_posteriors")
+        connection.execute("DELETE FROM policy_feature_posteriors")
+        rebuilt = 0
+
+        outcomes = connection.execute(
+            "SELECT o.*,r.bvid AS candidate_bvid,r.payload_json AS candidate_payload_json,v.* "
+            "FROM effective_outcomes o JOIN run_candidates r ON r.impression_id=o.impression_id "
+            "JOIN videos v ON v.bvid=r.bvid ORDER BY o.occurred_at,o.impression_id"
+        ).fetchall()
+        for raw in outcomes:
+            row = dict(raw)
             video = VideoRepository.from_run_row(row)
             video["bvid"] = str(row["candidate_bvid"])
             self.update_posteriors_in_transaction(
                 connection,
                 video,
-                signal[0],
-                signal[1]
-                * position_weight_factor(
-                    str(row["event_type"]), row.get("candidate_position")
-                ),
+                float(row["effective_reward"]),
+                float(row["training_weight"]),
                 int(row["occurred_at"]),
             )
             rebuilt += 1
@@ -827,33 +1100,106 @@ class EventService:
                 )
                 rebuilt += 1
 
-        history = connection.execute(
-            "SELECT w.*,r.bvid AS candidate_bvid,r.position AS candidate_position,"
-            "r.payload_json AS candidate_payload_json,v.* FROM watch_observations w "
-            "JOIN run_candidates r ON r.impression_id=w.impression_id "
-            "JOIN videos v ON v.bvid=r.bvid "
-            "WHERE w.ambiguous=0 AND w.impression_id IS NOT NULL "
-            "AND w.source_observation_id LIKE 'history:%' "
-            "ORDER BY w.observed_at,w.id"
+        policy_specs = {"more": (1.0, 1.0), "less": (0.25, 0.75), "block": (0.0, 1.0)}
+        policy_rows = connection.execute(
+            "SELECT p.*,r.bvid AS candidate_bvid,r.payload_json AS candidate_payload_json,v.* "
+            "FROM policy_feedback_current p JOIN run_candidates r ON r.impression_id=p.impression_id "
+            "JOIN videos v ON v.bvid=r.bvid WHERE p.direction<>'clear' "
+            "ORDER BY p.occurred_at,p.impression_id"
         ).fetchall()
-        for raw in history:
+        for raw in policy_rows:
             row = dict(raw)
+            reward, weight = policy_specs[str(row["direction"])]
             video = VideoRepository.from_run_row(row)
             video["bvid"] = str(row["candidate_bvid"])
             self.update_posteriors_in_transaction(
                 connection,
                 video,
-                float(row["reward"]),
-                clamp(float(row["attribution_confidence"]))
-                * 0.5
-                * position_weight_factor("WATCH", row.get("candidate_position")),
-                int(row["observed_at"]),
+                reward,
+                weight,
+                int(row["occurred_at"]),
+                posterior_table="policy_feature_posteriors",
+            )
+            rebuilt += 1
+
+        weak_rows = connection.execute(
+            "SELECT e.*,r.position AS candidate_position,r.bvid AS candidate_bvid,"
+            "r.payload_json AS candidate_payload_json,v.* FROM interaction_events e "
+            "JOIN run_candidates r ON r.impression_id=e.impression_id "
+            "JOIN videos v ON v.bvid=r.bvid "
+            "WHERE e.event_type IN ('WEAK_NEGATIVE_SETTLED','WEAK_CLICK_SETTLED') "
+            "ORDER BY e.ingest_seq"
+        ).fetchall()
+        for raw in weak_rows:
+            row = dict(raw)
+            metadata = json_loads(row.get("metadata_json"), {})
+            video = VideoRepository.from_run_row(row)
+            video["bvid"] = str(row["candidate_bvid"])
+            self.update_posteriors_in_transaction(
+                connection,
+                video,
+                clamp(float(metadata.get("reward", 0))),
+                clamp(float(metadata.get("weight", 0.1)))
+                * position_weight_factor(str(row["event_type"]), row.get("candidate_position")),
+                int(row["occurred_at"]),
+                posterior_table="policy_feature_posteriors",
             )
             rebuilt += 1
         return rebuilt
 
+    def migrate_v7(self) -> int:
+        """Install the auditable evidence boundary once, then rebuild projections."""
+        with self.db.transaction() as connection:
+            marker = connection.execute(
+                "SELECT 1 FROM app_settings WHERE key='outcome_projection_v7'"
+            ).fetchone()
+            if marker:
+                return self._rebuild_posteriors_in_transaction(connection)
+            self.preferences.rebase_behavior_evidence_in_transaction(connection)
+            self._refresh_v7_projections_in_transaction(connection)
+            outcome_ids = [
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT impression_id FROM effective_outcomes ORDER BY impression_id"
+                ).fetchall()
+            ]
+            self._sync_outcome_preference_evidence(connection, outcome_ids)
+            preferences = [
+                dict(row)
+                for row in connection.execute("SELECT * FROM preferences_current").fetchall()
+            ]
+            for preference in preferences:
+                preference["exceptions"] = json_loads(preference.get("exceptions_json"), [])
+            verified_appended = False
+            for video, signals in self._effective_verified_signals(connection).values():
+                for signal in signals:
+                    for preference in preferences:
+                        match = self._signal_match(preference, video, signal)
+                        if not match:
+                            continue
+                        self.preferences.set_verified_evidence_in_transaction(
+                            connection,
+                            preference["id"],
+                            reward=signal.reward,
+                            match_strength=match,
+                            signal_quality=signal.weight,
+                            evidence_id=signal.evidence_id,
+                            signal_type=signal.event_type.value,
+                            signal_event_id=signal.event_id,
+                        )
+                        verified_appended = True
+            if verified_appended:
+                self.preferences.rebuild_in_transaction(connection)
+            rebuilt = self._rebuild_posteriors_in_transaction(connection)
+            timestamp = now_ms()
+            connection.execute(
+                "INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)",
+                ("outcome_projection_v7", json_dumps({"version": 7}), timestamp),
+            )
+            return rebuilt
+
     def rebuild_posteriors(self) -> int:
-        """Rebuild the feature projection solely from immutable behavior facts."""
+        """Rebuild satisfaction and policy projections from immutable facts."""
         with self.db.transaction() as connection:
             return self._rebuild_posteriors_in_transaction(connection)
 
@@ -934,6 +1280,7 @@ class EventService:
                     video = VideoRepository.from_run_row(row)
                     video["bvid"] = row["bvid"]
                     fact = self._interaction_fact(event, video)
+                    self._validate_feedback_metadata(connection, event)
                     ingested_at = now_ms()
                     occurred_at = min(event.client_ts, ingested_at + 5 * 60_000)
 
@@ -1083,38 +1430,22 @@ class EventService:
                                 ):
                                     question_reward = item.reward
                                     break
-                        elif signal:
-                            self.update_posteriors_in_transaction(
-                                connection,
-                                video,
-                                signal[0],
-                                signal[1]
-                                * position_weight_factor(
-                                    event.event_type.value, row.get("position")
-                                ),
-                                occurred_at,
-                            )
-                            evidence_added = False
-                            preference_rows = connection.execute(
-                                "SELECT * FROM preferences_current WHERE active=1"
-                            ).fetchall()
-                            for preference_row in preference_rows:
-                                preference = dict(preference_row)
-                                preference["exceptions"] = json_loads(
-                                    preference.get("exceptions_json"), []
-                                )
-                                match = preference_matches(preference, video)
-                                if match and self.preferences.add_evidence_in_transaction(
-                                    connection,
-                                    preference["id"],
-                                    reward=signal[0],
-                                    match_strength=match,
-                                    signal_quality=signal[1],
-                                    evidence_id=event.event_id,
-                                ):
-                                    evidence_added = True
-                            if evidence_added:
-                                self.preferences.rebuild_in_transaction(connection)
+                        if (
+                            event.event_type
+                            in {
+                                EventType.WATCH,
+                                EventType.SATISFACTION,
+                                EventType.POLICY_FEEDBACK,
+                                EventType.LIKE,
+                                EventType.LESS,
+                                EventType.DISLIKE,
+                            }
+                            or fact.qualified
+                        ):
+                            # One authoritative replay keeps incremental ingest
+                            # identical to startup rebuild and makes corrections
+                            # replace, rather than add to, prior observations.
+                            self._rebuild_posteriors_in_transaction(connection)
                 accepted += 1
                 if signal and video and self.questions and event.event_type == EventType.WATCH:
                     if signal[0] >= 0.6:

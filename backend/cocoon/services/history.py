@@ -6,10 +6,14 @@ from ..attribution import attribute_history
 from ..db import Database
 from ..preferences import PreferenceService
 from ..providers import BiliReadProvider, ProviderError
-from ..recommender import position_weight_factor, preference_matches, satisfaction_reward
-from ..util import json_dumps, json_loads, new_id, now_ms
+from ..recommender import satisfaction_reward
+from ..util import json_dumps, new_id, now_ms
 from .events import EventService
 from .videos import VideoRepository
+
+# Provider failures reschedule a check instead of consuming its schedule slot.
+# After this many failures the window is given up on and reported as completed.
+MAX_HISTORY_RETRIES = 3
 
 
 class HistorySyncService:
@@ -45,13 +49,17 @@ class HistorySyncService:
             retry_at = now_ms() + 15 * 60_000
             with self.db.transaction() as connection:
                 connection.executemany(
-                    "UPDATE pending_history_checks SET due_at=?, attempt_index=attempt_index+1 "
-                    "WHERE id=? AND attempt_index<3",
-                    [(retry_at, row["id"]) for row in due if row["attempt_index"] < 3],
+                    "UPDATE pending_history_checks SET due_at=?, retries=retries+1 "
+                    "WHERE id=? AND retries<?",
+                    [
+                        (retry_at, row["id"], MAX_HISTORY_RETRIES)
+                        for row in due
+                        if row["retries"] < MAX_HISTORY_RETRIES
+                    ],
                 )
                 connection.executemany(
                     "UPDATE pending_history_checks SET status='completed',completed_at=? WHERE id=?",
-                    [(now_ms(), row["id"]) for row in due if row["attempt_index"] >= 3],
+                    [(now_ms(), row["id"]) for row in due if row["retries"] >= MAX_HISTORY_RETRIES],
                 )
             return {"due": len(due), "observations": 0}
         clicks = self.db.fetch_all(
@@ -67,14 +75,6 @@ class HistorySyncService:
         inserted = 0
         signals: list[tuple[str, dict[str, Any], float, float, str]] = []
         with self.db.transaction() as connection:
-            preference_rows = [
-                dict(row) for row in connection.execute(
-                    "SELECT * FROM preferences_current WHERE active=1"
-                ).fetchall()
-            ]
-            for preference in preference_rows:
-                preference["exceptions"] = json_loads(preference.get("exceptions_json"), [])
-            evidence_added = False
             for attribution in attributions:
                 item = attribution.history_item
                 duration = max(0, int(item.get("duration") or 0))
@@ -108,31 +108,17 @@ class HistorySyncService:
                     if video_row:
                         row_dict = dict(video_row)
                         video = VideoRepository.from_run_row(row_dict)
-                        quality = attribution.confidence * 0.5
-                        self.events.update_posteriors_in_transaction(
-                            connection,
-                            video,
-                            reward,
-                            quality
-                            * position_weight_factor(
-                                "WATCH", row_dict.get("candidate_position")
-                            ),
-                            int(item.get("viewed_at") or now_ms()),
+                        signals.append(
+                            (
+                                attribution.impression_id,
+                                video,
+                                reward,
+                                attribution.confidence,
+                                source_id,
+                            )
                         )
-                        for preference in preference_rows:
-                            match = preference_matches(preference, video)
-                            if match and self.preferences.add_evidence_in_transaction(
-                                connection,
-                                preference["id"],
-                                reward=reward,
-                                match_strength=match,
-                                signal_quality=quality,
-                                evidence_id=source_id,
-                            ):
-                                evidence_added = True
-                        signals.append((attribution.impression_id, video, reward, quality, source_id))
-            if evidence_added:
-                self.preferences.rebuild_in_transaction(connection)
+            if inserted:
+                self.events._rebuild_posteriors_in_transaction(connection)
             connection.executemany(
                 "UPDATE pending_history_checks SET status='completed',completed_at=? WHERE id=?",
                 [(now_ms(), row["id"]) for row in due],

@@ -1,6 +1,6 @@
 type KnownOr<T extends string> = T | (string & {})
 
-export type AppRoute = 'feed' | 'instructions' | 'preferences' | 'insights' | 'settings'
+export type AppRoute = 'feed' | 'preferences' | 'insights' | 'settings'
 export type FeedMode = KnownOr<'shadow' | 'interleave' | 'rerank'>
 export type VerifiedInteractionType = 'LIKE' | 'COMMENT' | 'FOLLOW' | 'COIN' | 'FAVORITE' | 'TRIPLE' | 'VOTE'
 
@@ -18,11 +18,20 @@ export interface FeedFilterStatus {
   persistentCount?: number
   nextRunCount?: number
   semanticState?: KnownOr<'available' | 'partial' | 'unavailable' | 'not_required'>
+  semantic?: {
+    state?: string
+    rule_count?: number
+    evaluated_rule_count?: number
+    hard_rule_count?: number
+    candidate_count?: number
+    evaluated_candidates?: number
+    failed_batches?: number
+  }
   reasons: string[]
 }
 
 export interface ProviderStatus {
-  state: KnownOr<'healthy' | 'paused' | 'disabled' | 'cache'>
+  state: KnownOr<'healthy' | 'paused' | 'disabled' | 'cache' | 'probe_required'>
   label?: string
   reason?: string
   pausedUntil?: string
@@ -97,6 +106,10 @@ export interface Preference {
   id: string
   label: string
   direction: 'positive' | 'negative'
+  scopeType?: string
+  scopeValue?: string
+  hardFilter?: boolean
+  active?: boolean
   lifecycle: KnownOr<'long_term' | 'temporary'>
   weight: number
   alpha: number
@@ -108,6 +121,15 @@ export interface Preference {
   updatedAt: string
   effect?: string
   events: PreferenceEvent[]
+}
+
+export interface ManualPreferenceInput {
+  polarity: 'positive' | 'negative'
+  scope_type: 'tag' | 'up' | 'tname' | 'duration' | 'semantic'
+  scope_value: string
+  weight?: number
+  hard_filter?: boolean
+  lifecycle?: 'next_run' | 'persistent'
 }
 
 export interface PreferenceCollection {
@@ -132,6 +154,24 @@ export interface AnomalyQuestion {
 }
 
 export interface Metrics {
+  satisfaction: {
+    worth: number
+    rated: number
+    worthRate: number | null
+    daily: Array<{ date: string; worth: number; ratings: number; worthRate: number | null }>
+  }
+  engagement: {
+    averageWatchReward: number | null
+    outcomes: number
+    seriousImpressions: number
+    coverageRate: number
+    daily: Array<{ date: string; outcomes: number; averageWatchReward: number | null; coverageRate: number }>
+  }
+  utility: {
+    score: number
+    seriousImpressions: number
+    daily: Array<{ date: string; score: number; impressions: number }>
+  }
   activeDays: number
   validImpressions: number
   attributedWatches: number

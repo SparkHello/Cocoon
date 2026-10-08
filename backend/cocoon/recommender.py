@@ -11,12 +11,17 @@ from .util import clamp
 
 
 def satisfaction_reward(watch_seconds: float, duration_seconds: float) -> float:
-    """Reward balances absolute attention and completion for short and long videos."""
+    """Duration-neutral engagement reward used by the v7 outcome projection.
+
+    Completion keeps a fully watched short or long video at 1. Unknown duration
+    can only contribute the attention component, capped at 0.35.
+    """
     watch = max(0.0, float(watch_seconds))
     duration = max(0.0, float(duration_seconds))
-    absolute = min(1.0, math.log1p(watch) / math.log(1201))
     completion = min(1.0, watch / duration) if duration > 0 else 0.0
-    return clamp(0.5 * absolute + 0.5 * completion)
+    attention_denominator = min(duration, 1200.0) if duration > 0 else 1200.0
+    attention = min(1.0, watch / attention_denominator)
+    return clamp(0.65 * completion + 0.35 * attention)
 
 
 def duration_bucket(duration_seconds: int | float) -> str:
@@ -436,6 +441,7 @@ class Score:
     preference_adjustment: float
     final_score: float
     quality_adjustment: float = 0.0
+    policy_adjustment: float = 0.0
     exploration: bool = False
     reason: str = ""
 
@@ -443,6 +449,7 @@ class Score:
 @dataclass(slots=True)
 class Recommender:
     posteriors: Mapping[str, Posterior | Mapping[str, Any]] = field(default_factory=dict)
+    policy_posteriors: Mapping[str, Posterior | Mapping[str, Any]] = field(default_factory=dict)
     mmr_lambda: float = 0.8
     context_k: float = 12.0
     feature_k: float = 6.0
@@ -452,6 +459,18 @@ class Recommender:
 
     def _posterior(self, key: str) -> Posterior:
         raw = self.posteriors.get(key)
+        if isinstance(raw, Posterior):
+            return raw
+        if raw:
+            return Posterior(
+                alpha=float(raw.get("alpha", 1.0)),
+                beta=float(raw.get("beta", 1.0)),
+                evidence_count=float(raw.get("evidence_count", 0.0)),
+            )
+        return Posterior()
+
+    def _policy_posterior(self, key: str) -> Posterior:
+        raw = self.policy_posteriors.get(key)
         if isinstance(raw, Posterior):
             return raw
         if raw:
@@ -516,6 +535,27 @@ class Recommender:
             total_weight = sum(weight for _, weight in weighted_samples) or 1.0
             model = sum(value * weight for value, weight in weighted_samples) / total_weight
 
+            policy_samples: list[tuple[float, float]] = []
+            policy_global = self._policy_posterior("global")
+            for key, weight, contextual in video_features(candidate, at):
+                posterior = self._policy_posterior(key)
+                value = context_shrink(
+                    posterior.mean,
+                    policy_global.mean,
+                    posterior.evidence_count,
+                    self.context_k if contextual else self.feature_k,
+                )
+                policy_samples.append((value, weight))
+            policy_weight = sum(weight for _, weight in policy_samples) or 1.0
+            policy_score = (
+                sum(value * weight for value, weight in policy_samples) / policy_weight
+                if policy_samples
+                else policy_global.mean
+            )
+            policy_adjustment = max(
+                -0.20, min(0.20, (policy_score - 0.5) * 0.4)
+            )
+
             adjustment, preference_matches_for_candidate = _preference_effects(
                 preferences, candidate, cap=self.preference_cap
             )
@@ -532,6 +572,7 @@ class Recommender:
                 base_weight * base
                 + model_weight * model
                 + adjustment
+                + policy_adjustment
                 + quality_adjustment
                 - float(candidate.get("_recency_penalty", 0))
             )
@@ -546,6 +587,7 @@ class Recommender:
                     preference_adjustment=adjustment,
                     final_score=final,
                     quality_adjustment=quality_adjustment,
+                    policy_adjustment=policy_adjustment,
                     reason=reason,
                 )
             )
@@ -614,11 +656,14 @@ class Recommender:
                 break
             new_up = str(item.candidate.get("up_mid") or item.candidate.get("up_name"))
             replacement_index: int | None = None
+            # Scan from the tail and stop at the first eligible slot, so an
+            # uncertain item always displaces the weakest remaining card. The
+            # per-UP cap is enforced by prospective_count, so there is no reason
+            # to prefer a same-uploader victim at the cost of a stronger slot.
             for index in range(len(selected) - 1, -1, -1):
                 victim = selected[index]
                 if victim.exploration:
                     continue
-                victim_up = str(victim.candidate.get("up_mid") or victim.candidate.get("up_name"))
                 prospective_count = sum(
                     1
                     for other_index, other in enumerate(selected)
@@ -628,8 +673,7 @@ class Recommender:
                 )
                 if prospective_count < 2:
                     replacement_index = index
-                    if victim_up == new_up:
-                        break
+                    break
             if replacement_index is None:
                 continue
             item.exploration = True

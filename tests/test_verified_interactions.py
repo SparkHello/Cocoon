@@ -103,7 +103,10 @@ def test_frontend_local_ui_like_remains_explicit_training_signal(api) -> None:
     response = client.post("/api/events/batch", json={"events": [payload]}).json()
 
     assert response == {"accepted": 1, "duplicates": 0, "errors": []}
-    assert _global_evidence(services) == pytest.approx(3.0)
+    assert _global_evidence(services) == pytest.approx(0.0)
+    assert services.db.scalar(
+        "SELECT evidence_count FROM policy_feature_posteriors WHERE feature_key='global'"
+    ) == pytest.approx(1.0)
     stored = services.db.fetch_one(
         "SELECT source,verified,verification,dedupe_key FROM interaction_events "
         "WHERE id='local-ui-like'"
@@ -667,7 +670,7 @@ def test_feature_snapshot_prevents_metadata_enrichment_replay_drift(api) -> None
             row["beta"],
             row["evidence_count"],
         )
-        for row in services.db.fetch_all("SELECT * FROM feature_posteriors")
+        for row in services.db.fetch_all("SELECT * FROM policy_feature_posteriors")
     }
     services.db.execute(
         "UPDATE videos SET tags_json='[\"mutated-tag\"]',tname='mutated-area',"
@@ -682,7 +685,7 @@ def test_feature_snapshot_prevents_metadata_enrichment_replay_drift(api) -> None
             row["beta"],
             row["evidence_count"],
         )
-        for row in services.db.fetch_all("SELECT * FROM feature_posteriors")
+        for row in services.db.fetch_all("SELECT * FROM policy_feature_posteriors")
     }
     assert after == before
     assert f"tag:{video['tags'][0].casefold()}" in after

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -145,6 +145,50 @@ CREATE TABLE IF NOT EXISTS feature_posteriors (
     updated_at INTEGER NOT NULL
 );
 
+-- v7 projections. Raw interaction/watch rows remain immutable facts; these
+-- tables select exactly one current interpretation per impression.
+CREATE TABLE IF NOT EXISTS effective_outcomes (
+    impression_id TEXT PRIMARY KEY REFERENCES run_candidates(impression_id),
+    watch_observation_id TEXT REFERENCES watch_observations(id),
+    satisfaction_event_id TEXT REFERENCES interaction_events(id),
+    watch_source TEXT,
+    watch_seconds INTEGER,
+    duration_seconds INTEGER,
+    watch_reward REAL,
+    satisfaction_rating TEXT CHECK(
+        satisfaction_rating IS NULL OR satisfaction_rating IN ('worth','neutral','not_worth')
+    ),
+    satisfaction_reward REAL,
+    effective_reward REAL NOT NULL,
+    training_weight REAL NOT NULL,
+    attribution_confidence REAL NOT NULL DEFAULT 1,
+    signal_quality REAL NOT NULL DEFAULT 1,
+    source_priority INTEGER NOT NULL DEFAULT 0,
+    ambiguous INTEGER NOT NULL DEFAULT 0,
+    occurred_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_effective_outcomes_time
+    ON effective_outcomes(occurred_at);
+
+CREATE TABLE IF NOT EXISTS policy_feedback_current (
+    impression_id TEXT PRIMARY KEY REFERENCES run_candidates(impression_id),
+    event_id TEXT NOT NULL REFERENCES interaction_events(id),
+    direction TEXT NOT NULL CHECK(direction IN ('more','less','block','clear')),
+    occurred_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_policy_feedback_direction
+    ON policy_feedback_current(direction, occurred_at);
+
+CREATE TABLE IF NOT EXISTS policy_feature_posteriors (
+    feature_key TEXT PRIMARY KEY,
+    alpha REAL NOT NULL,
+    beta REAL NOT NULL,
+    evidence_count REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS preference_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -215,7 +259,11 @@ CREATE TABLE IF NOT EXISTS pending_history_checks (
     id TEXT PRIMARY KEY,
     impression_id TEXT NOT NULL REFERENCES run_candidates(impression_id),
     due_at INTEGER NOT NULL,
+    -- Immutable schedule slot (0..3) for this click's observation windows.
+    -- Provider retries move `retries`/`due_at`, never this column: it is part
+    -- of a UNIQUE key and settlement reads slot 3 as "the 24h window closed".
     attempt_index INTEGER NOT NULL,
+    retries INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     completed_at INTEGER,
     UNIQUE(impression_id, attempt_index)
@@ -355,6 +403,21 @@ class Database:
                 self._connection.execute(
                     f"ALTER TABLE impressions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 )
+
+        history_check_columns = {
+            row[1]
+            for row in self._connection.execute(
+                "PRAGMA table_info(pending_history_checks)"
+            ).fetchall()
+        }
+        if "retries" not in history_check_columns:
+            # Provider retries used to increment attempt_index, which collides
+            # with UNIQUE(impression_id, attempt_index) and blurs the schedule
+            # slot settlement depends on. Count retries separately.
+            self._connection.execute(
+                "ALTER TABLE pending_history_checks "
+                "ADD COLUMN retries INTEGER NOT NULL DEFAULT 0"
+            )
 
         interaction_columns = {
             row[1]

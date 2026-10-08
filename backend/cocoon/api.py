@@ -16,6 +16,8 @@ from .models import (
     InteractionStateResponse,
     ManualImportRequest,
     PhaseOverrideRequest,
+    PreferenceManualRequest,
+    PreferenceUpdateRequest,
     QuestionAnswerRequest,
     RollbackApplyRequest,
     RollbackRequest,
@@ -82,6 +84,53 @@ def build_router() -> APIRouter:
             "projected_at": utc_iso(),
             "items": _services(request).preferences.list(include_events=True),
         }
+
+    @router.post("/preferences/{preference_id}/toggle")
+    async def toggle_preference(preference_id: str, request: Request):
+        try:
+            result = _services(request).preferences.toggle(preference_id)
+        except KeyError as exc:
+            raise HTTPException(404, "preference not found") from exc
+        return {"ok": True, "preference": result}
+
+    @router.post("/preferences/{preference_id}/delete")
+    async def delete_preference(preference_id: str, request: Request):
+        try:
+            result = _services(request).preferences.delete(preference_id)
+        except KeyError as exc:
+            raise HTTPException(404, "preference not found") from exc
+        return {"ok": True, **result}
+
+    @router.post("/preferences/{preference_id}/update")
+    async def update_preference(
+        preference_id: str, payload: PreferenceUpdateRequest, request: Request
+    ):
+        try:
+            result = _services(request).preferences.update_preference(
+                preference_id, weight=payload.weight, hard_filter=payload.hard_filter
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "preference not found") from exc
+        return {"ok": True, "preference": result}
+
+    @router.post("/preferences/manual")
+    async def create_manual_preference(
+        payload: PreferenceManualRequest, request: Request
+    ):
+        try:
+            preference_id = _services(request).preferences.create_manual(
+                polarity=payload.polarity,
+                scope_type=payload.scope_type,
+                scope_value=payload.scope_value,
+                weight=payload.weight,
+                hard_filter=payload.hard_filter,
+                lifecycle=payload.lifecycle,
+                condition=payload.condition,
+                exceptions=payload.exceptions,
+            )
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "preference_id": preference_id}
 
     @router.post("/preferences/rollback-preview")
     async def rollback_preview(payload: RollbackRequest, request: Request):

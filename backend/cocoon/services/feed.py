@@ -88,12 +88,15 @@ class FeedService:
         }
         if not all_semantic or not candidates:
             return status
+
         if not self.deepseek or not self.deepseek.enabled:
             status.update(state="unavailable", reason="semantic_classifier_disabled")
             return status
+
         public_fields = ("bvid", "title", "up_name", "duration", "tname", "tags")
         allowed_preferences = {str(preference["id"]) for preference in semantic}
         by_bvid = {str(candidate.get("bvid")): candidate for candidate in candidates}
+
         for offset in range(0, len(candidates), 24):
             batch = candidates[offset : offset + 24]
             try:
@@ -199,7 +202,7 @@ class FeedService:
 
     def _model_state_snapshot(
         self, candidates: Sequence[Mapping[str, Any]], at: datetime
-    ) -> tuple[dict[str, Posterior], dict[str, Any], dict[str, Any]]:
+    ) -> tuple[dict[str, Posterior], dict[str, Posterior], dict[str, Any], dict[str, Any]]:
         """Capture exact posterior inputs and immutable-fact watermarks together."""
         relevant_keys = {"global"}
         for candidate in candidates:
@@ -213,6 +216,15 @@ class FeedService:
                 for row in connection.execute(
                     "SELECT feature_key,alpha,beta,evidence_count,updated_at "
                     f"FROM feature_posteriors WHERE feature_key IN ({placeholders}) "
+                    "ORDER BY feature_key",
+                    ordered_keys,
+                ).fetchall()
+            ]
+            policy_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT feature_key,alpha,beta,evidence_count,updated_at "
+                    f"FROM policy_feature_posteriors WHERE feature_key IN ({placeholders}) "
                     "ORDER BY feature_key",
                     ordered_keys,
                 ).fetchall()
@@ -262,15 +274,34 @@ class FeedService:
             )
             for row in decayed_rows
         }
+        decayed_policy_rows: list[dict[str, Any]] = []
+        for row in policy_rows:
+            factor = decay_factor(as_of - int(row["updated_at"]), half_life_ms)
+            decayed_policy_rows.append(
+                {
+                    **row,
+                    "alpha": 1 + (float(row["alpha"]) - 1) * factor,
+                    "beta": 1 + (float(row["beta"]) - 1) * factor,
+                    "evidence_count": float(row["evidence_count"]) * factor,
+                }
+            )
+        policy_posteriors = {
+            row["feature_key"]: Posterior(
+                row["alpha"], row["beta"], row["evidence_count"]
+            )
+            for row in decayed_policy_rows
+        }
         posterior_snapshot = {
             "feature_count": len(decayed_rows),
             "features": decayed_rows,
+            "policy_feature_count": len(decayed_policy_rows),
+            "policy_features": decayed_policy_rows,
             "as_of": as_of,
             "input_hash": hashlib.sha256(
                 json_dumps(decayed_rows).encode("utf-8")
             ).hexdigest(),
         }
-        return posteriors, posterior_snapshot, fact_watermark
+        return posteriors, policy_posteriors, posterior_snapshot, fact_watermark
 
     def current_phase(self, summary: Mapping[str, Any] | None = None) -> str:
         override = self.db.fetch_one(
@@ -282,7 +313,7 @@ class FeedService:
                 return value
         impressions = int(self.db.scalar("SELECT COUNT(*) FROM impressions") or 0)
         watches = int(self.db.scalar(
-            "SELECT COUNT(DISTINCT impression_id) FROM watch_observations WHERE impression_id IS NOT NULL AND ambiguous=0"
+            "SELECT COUNT(*) FROM effective_outcomes WHERE watch_observation_id IS NOT NULL"
         ) or 0)
         active_days = int(self.db.scalar(
             "SELECT COUNT(DISTINCT date(occurred_at/1000,'unixepoch','+8 hours')) FROM impressions"
@@ -290,9 +321,9 @@ class FeedService:
         if impressions < 300 or watches < 30 or active_days < 5:
             return "shadow"
         interleaved = int(self.db.scalar(
-            "SELECT COUNT(DISTINCT w.impression_id) FROM watch_observations w "
-            "JOIN run_candidates r ON r.impression_id=w.impression_id "
-            "JOIN feed_runs f ON f.id=r.run_id WHERE f.mode='interleaving' AND w.ambiguous=0"
+            "SELECT COUNT(*) FROM effective_outcomes o "
+            "JOIN run_candidates r ON r.impression_id=o.impression_id "
+            "JOIN feed_runs f ON f.id=r.run_id WHERE f.mode='interleaving'"
         ) or 0)
         interleaving_days = int(self.db.scalar(
             "SELECT COUNT(DISTINCT date(i.occurred_at/1000,'unixepoch','+8 hours')) "
@@ -541,15 +572,18 @@ class FeedService:
                 "semantic": semantic_status,
             }
         )
-        if semantic_state in {"unavailable", "partial"}:
+        if (
+            semantic_state in {"unavailable", "partial"}
+            and semantic_status.get("hard_rule_count", 0) > 0
+        ):
             qualifier = "不可用" if semantic_state == "unavailable" else "仅部分可用"
             filter_status.setdefault("reasons", []).append(
                 f"语义匹配{qualifier}；未完成分类的硬排除候选未被放行"
             )
-        posteriors, posterior_snapshot, fact_watermark = self._model_state_snapshot(
+        posteriors, policy_posteriors, posterior_snapshot, fact_watermark = self._model_state_snapshot(
             homepage_candidates, at
         )
-        recommender = Recommender(posteriors)
+        recommender = Recommender(posteriors, policy_posteriors)
         display_limit = min(request.limit, 12)
         scored_all = recommender.rank(
             homepage_candidates,

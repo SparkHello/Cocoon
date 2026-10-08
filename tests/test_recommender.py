@@ -40,14 +40,14 @@ def test_satisfaction_reward_balances_short_and_long_videos() -> None:
     short_half = satisfaction_reward(15, 30)
     long_attention = satisfaction_reward(1200, 2400)
 
-    assert short_half == pytest.approx(
-        0.5 * (math.log(16) / math.log(1201)) + 0.5 * 0.5
-    )
-    assert short_half == pytest.approx(0.4455, abs=0.001)
-    assert long_attention == pytest.approx(0.75)
+    assert short_half == pytest.approx(0.5)
+    assert long_attention == pytest.approx(0.675)
     assert short_half < long_attention
     assert satisfaction_reward(-10, 30) == 0
     assert satisfaction_reward(9999, 30) == 1
+    assert satisfaction_reward(20, 20) == 1
+    assert satisfaction_reward(3600, 3600) == 1
+    assert satisfaction_reward(1200, 0) == pytest.approx(0.35)
 
 
 def test_semantic_model_only_supplies_condition_match_not_rank_order() -> None:
@@ -262,3 +262,39 @@ def test_position_weight_factor_exempts_explicit_and_bounds_uplift() -> None:
     assert position_weight_factor("WATCH", 1) == pytest.approx(math.log2(3))
     assert position_weight_factor("WATCH", 11) == pytest.approx(2.0)
     assert position_weight_factor("WATCH", None) == 1.0
+
+
+def test_exploration_slots_displace_the_weakest_cards_not_the_strongest() -> None:
+    # Twenty distinct uploaders: eight carry real evidence, the rest are cold.
+    candidates = [_candidate(index, up_mid=index) for index in range(20)]
+    posteriors: dict[str, Posterior] = {
+        "global": Posterior(alpha=1 + 40 * 0.6, beta=1 + 40 * 0.4, evidence_count=40)
+    }
+    for index in range(8):
+        posteriors[f"up:{index}"] = Posterior(
+            alpha=1 + 20 * 0.95, beta=1 + 20 * 0.05, evidence_count=20
+        )
+    at = datetime(2026, 7, 15, 20, 0, tzinfo=SHANGHAI)
+
+    for seed in range(25):
+        ranked = Recommender(posteriors=posteriors).rank(
+            candidates, seed=seed, at=at, limit=12
+        )
+        explored = [index for index, item in enumerate(ranked) if item.exploration]
+        if not explored:
+            continue
+        # An uncertain item takes the tail of the feed; the head keeps the
+        # strongest cards the ranker actually believes in.
+        assert min(explored) >= len(ranked) - 2, f"seed {seed} displaced a top card"
+        # Every exploited card outscores the uncertain ones it kept ahead of.
+        exploited = [item.final_score for item in ranked if not item.exploration]
+        assert min(exploited) >= max(
+            item.final_score for item in ranked if item.exploration
+        )
+
+        up_counts: dict[object, int] = {}
+        for item in ranked:
+            up_counts[item.candidate["up_mid"]] = (
+                up_counts.get(item.candidate["up_mid"], 0) + 1
+            )
+        assert max(up_counts.values()) <= 2

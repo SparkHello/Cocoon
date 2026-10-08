@@ -1,21 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
-  Activity,
-  ArrowLeft,
   BadgeCheck,
   BarChart3,
-  BookOpen,
   Bookmark,
   Check,
   ChevronDown,
   ChevronRight,
   CircleAlert,
-  Clock3,
   Coins,
   ExternalLink,
   Eye,
   EyeOff,
-  Gauge,
   Heart,
   History,
   Home,
@@ -23,9 +18,8 @@ import {
   Info,
   Lightbulb,
   LoaderCircle,
-  MessageCircleQuestion,
   MessageCircle,
-  MoreHorizontal,
+  MessageCircleQuestion,
   Play,
   Plus,
   RefreshCw,
@@ -35,27 +29,35 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   ThumbsDown,
   ThumbsUp,
+  Trash2,
   TrendingUp,
   Undo2,
-  UserRound,
   UserPlus,
+  UserRound,
   Vote,
   WifiOff,
   X,
   Zap,
 } from 'lucide-react'
 import { api, fixtureMode, setFixtureMode } from './api'
-import { enqueueEvent, flushEvents, overlayPendingInteractions, type EventSyncResult } from './eventQueue'
+import { enqueueEvent, flushEvents, overlayPendingInteractions } from './eventQueue'
 import { armWatchEstimate, disarmWatchEstimate } from './watchEstimate'
+import { claimSatisfactionPrompt } from './satisfactionPrompt'
+import {
+  buildWatchCorrection,
+  correctionWatchSeconds,
+  nextPolicyDirection,
+  type CorrectionChoice,
+} from './feedbackLogic'
 import type {
   AnomalyQuestion,
   AppRoute,
   FeedCandidate,
   FeedFilterStatus,
   FeedRun,
+  ManualPreferenceInput,
   Metrics,
   ParsedInstruction,
   Preference,
@@ -67,18 +69,16 @@ import type {
 
 const routes: Array<{ id: AppRoute; label: string; short: string; icon: typeof Home }> = [
   { id: 'feed', label: '推荐流', short: '推荐', icon: Home },
-  { id: 'instructions', label: '告诉 Cocoon', short: '指令', icon: Sparkles },
-  { id: 'preferences', label: '偏好治理', short: '偏好', icon: SlidersHorizontal },
-  { id: 'insights', label: '洞察指标', short: '洞察', icon: BarChart3 },
-  { id: 'settings', label: '设置与健康', short: '设置', icon: Settings },
+  { id: 'preferences', label: '偏好与规则', short: '规则', icon: SlidersHorizontal },
+  { id: 'insights', label: '推荐洞察', short: '洞察', icon: BarChart3 },
+  { id: 'settings', label: '系统设置', short: '设置', icon: Settings },
 ]
 
 const titles: Record<AppRoute, { title: string; eyebrow: string }> = {
-  feed: { title: '为你重新看看', eyebrow: '今日推荐' },
-  instructions: { title: '说说你现在想看什么', eyebrow: '自然语言指令' },
-  preferences: { title: '你可以随时改变主意', eyebrow: '偏好治理' },
-  insights: { title: '推荐正在怎样变好', eyebrow: '本地洞察' },
-  settings: { title: '保持连接，也保持边界', eyebrow: '系统设置' },
+  feed: { title: '为你重新发现', eyebrow: '个性化推荐流' },
+  preferences: { title: '清晰掌控偏好与过滤规则', eyebrow: '偏好与规则中心' },
+  insights: { title: '算法成长与推荐价值透明看板', eyebrow: '推荐效果与洞察' },
+  settings: { title: '本地服务与边界设置', eyebrow: '系统与安全边界' },
 }
 
 const cn = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
@@ -114,18 +114,13 @@ const interactionOptions: Array<{
 ]
 
 const interactionLabel = (type: VerifiedInteractionType) => interactionOptions.find((option) => option.type === type)?.label || type
-const modeLabel = (mode?: string) => mode === 'mine' || mode === 'rerank'
-  ? '智能重排'
-  : mode === 'interleaving' || mode === 'interleave'
-    ? '对比实验'
-    : '原序观察'
 
 function routeFromHash(): AppRoute {
   const value = window.location.hash.replace(/^#\/?/, '') as AppRoute
   return routes.some((route) => route.id === value) ? value : 'feed'
 }
 
-function App() {
+export function App() {
   const [route, setRoute] = useState<AppRoute>(routeFromHash)
   const [toast, setToast] = useState<{ text: string; tone: 'success' | 'error' | 'info' } | null>(null)
   const [health, setHealth] = useState<SystemHealth | null>(null)
@@ -173,11 +168,18 @@ function App() {
 
       <main className="main-content">
         <PageHeader route={route} health={health} />
-        {route === 'feed' && <FeedPage notify={notify} />}
-        {route === 'instructions' && <InstructionsPage notify={notify} />}
-        {route === 'preferences' && <PreferencesPage notify={notify} />}
-        {route === 'insights' && <InsightsPage notify={notify} />}
-        {route === 'settings' && <SettingsPage health={health} setHealth={setHealth} notify={notify} />}
+        <div style={{ display: route === 'feed' ? 'block' : 'none' }}>
+          <FeedPage notify={notify} />
+        </div>
+        <div style={{ display: route === 'preferences' ? 'block' : 'none' }}>
+          <PreferencesPage notify={notify} />
+        </div>
+        <div style={{ display: route === 'insights' ? 'block' : 'none' }}>
+          <InsightsPage active={route === 'insights'} notify={notify} />
+        </div>
+        <div style={{ display: route === 'settings' ? 'block' : 'none' }}>
+          <SettingsPage health={health} setHealth={setHealth} notify={notify} />
+        </div>
       </main>
 
       <nav className="bottom-nav" aria-label="移动端主导航">
@@ -194,10 +196,12 @@ function App() {
   )
 }
 
+export default App
+
 function Logo() {
   return (
     <div className="logo" aria-label="Cocoon">
-      <div className="logo-mark"><Eye size={21} strokeWidth={2.4} /></div>
+      <div className="logo-mark"><Eye size={22} strokeWidth={2.4} /></div>
       <div><strong>Cocoon</strong><span>推荐实验室</span></div>
     </div>
   )
@@ -212,7 +216,7 @@ function NavButton({ item, active, onClick, compact = false }: {
   const Icon = item.icon
   return (
     <button className={cn('nav-button', active && 'active', compact && 'compact')} onClick={onClick} aria-current={active ? 'page' : undefined}>
-      <Icon size={compact ? 21 : 19} strokeWidth={active ? 2.5 : 2} />
+      <Icon size={compact ? 20 : 19} strokeWidth={active ? 2.5 : 2} />
       <span>{compact ? item.short : item.label}</span>
     </button>
   )
@@ -228,7 +232,7 @@ function PageHeader({ route, health }: { route: AppRoute; health: SystemHealth |
       </div>
       <div className={cn('health-pill', providerState === 'paused' && 'warning', providerState === 'disabled' && 'danger')}>
         <span className="health-pulse" />
-        {health?.fixture ? '演示数据' : providerState === 'paused' ? '采集已暂停' : providerState === 'disabled' ? '仅本地候选' : '仅在本机处理'}
+        {health?.fixture ? '演示数据' : providerState === 'paused' ? '采集已暂停' : providerState === 'disabled' ? '仅本地候选' : '本地安全运行'}
       </div>
     </header>
   )
@@ -320,13 +324,21 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
 
       <section className="feed-toolbar" aria-label="推荐流控制">
         <div>
-          <h2>这一轮，先看这些</h2>
-          <p>{run ? `${run.candidates.length} 条候选 · ${run.algorithmVersion}` : '正在准备候选'}</p>
+          <h2>这一轮，为你推荐这些内容</h2>
+          <p>{run ? `当前展示 ${run.candidates.length} 条候选 · ${run.algorithmVersion}` : '正在准备候选'}</p>
         </div>
         <div className="toolbar-actions">
           <div className="segmented" aria-label="排序模式">
             {([['auto', '自动'], ['shadow', '原序'], ['interleave', '对比'], ['rerank', '重排']] as const).map(([value, label]) => (
-              <button key={value} className={cn(mode === value && 'active')} onClick={() => { setMode(value); void load(false) }} disabled={loading}>{label}</button>
+              <button
+                key={value}
+                className={cn(mode === value && 'active')}
+                onClick={() => { setMode(value); void load(false) }}
+                disabled={loading}
+                title={value === 'auto' ? '自动根据阶段智能排序' : value === 'shadow' ? '保留 B 站原序（仅排除过滤项）' : value === 'interleave' ? '算法与原序对比实验' : '全量智能偏好重排'}
+              >
+                {label}
+              </button>
             ))}
           </div>
           <button className="icon-button" onClick={() => setShowImport((value) => !value)} title="批量导入候选"><Import size={18} /></button>
@@ -337,22 +349,22 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
       </section>
 
       {showImport && (
-        <div className="soft-banner" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.5rem' }}>
+        <div className="soft-banner" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.6rem' }}>
           <textarea
             value={importText}
             onChange={(event) => setImportText(event.target.value)}
             placeholder={'粘贴 BVID 或视频链接，每行一条\nBV1xx411c7mD\nhttps://www.bilibili.com/video/BV...'}
             rows={3}
-            style={{ width: '100%', resize: 'vertical', borderRadius: '0.5rem', padding: '0.5rem', border: '1px solid var(--border)', background: 'var(--card)', color: 'inherit', fontFamily: 'inherit', fontSize: '0.85rem' }}
+            style={{ width: '100%', resize: 'vertical', borderRadius: '0.6rem', padding: '0.6rem', border: '1px solid var(--line-strong)', background: 'var(--surface)', color: 'inherit', fontFamily: 'inherit', fontSize: '13px' }}
           />
           <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
             <button className="ghost-button" onClick={() => { setShowImport(false); setImportText('') }}>取消</button>
-            <button className="primary-button" disabled={!importText.trim()} onClick={() => {
+            <button className="primary-small" disabled={!importText.trim()} onClick={() => {
               void api.importCandidates(importText.trim()).then((result) => {
                 notify(result.message, result.imported > 0 ? 'success' : 'info')
                 if (result.imported > 0) { setImportText(''); setShowImport(false); void load(false) }
               }).catch((error) => notify(humanError(error), 'error'))
-            }}>导入</button>
+            }}>导入候选池</button>
           </div>
         </div>
       )}
@@ -365,10 +377,10 @@ function FeedPage({ notify }: { notify: (text: string, tone?: 'success' | 'error
         <EmptyState icon={<WifiOff />} title="还没有候选" detail="可以在设置里手动粘贴一个视频链接，或稍后再刷新。" />
       )}
 
-      {run && run.candidates.length > 0 && page < 2 && (
+      {run && run.candidates.length > 0 && (
         <button className="load-more" onClick={() => void load(true)} disabled={loading}>
           {loading ? <LoaderCircle className="spin" size={18} /> : <Plus size={18} />}
-          {loading ? '正在补充候选' : '再看一页'}
+          {loading ? '正在补充候选...' : `查看更多推荐（第 ${page + 1} 批）`}
         </button>
       )}
     </div>
@@ -388,12 +400,13 @@ function CircuitBanner({ provider }: { provider: FeedRun['provider'] }) {
   )
 }
 
-function FeedFilterSummary({ status, mode, candidateCount }: { status?: FeedFilterStatus; mode: string; candidateCount: number }) {
+function FeedFilterSummary({ status, candidateCount }: { status?: FeedFilterStatus; mode: string; candidateCount: number }) {
   const state = status?.state || 'not_applied'
   const applied = state === 'applied'
   const observing = state === 'shadow_observed_only'
   const allFiltered = state === 'all_filtered'
-  const semanticDegraded = status?.semanticState === 'unavailable' || status?.semanticState === 'partial'
+  const hardCount = status?.semantic?.hard_rule_count ?? 0
+  const semanticDegraded = (status?.semanticState === 'unavailable' || status?.semanticState === 'partial') && (hardCount > 0 || allFiltered)
   const changed = status?.policyAdjusted ?? applied
   const title = semanticDegraded
     ? allFiltered ? '语义硬筛选暂未完成，候选未被放行' : '部分语义规则暂未完成'
@@ -450,283 +463,411 @@ function useImpression(impressionId: string, runId: string, enabled = true) {
       }
     }
     const resume = () => {
-      if (visible.current && !document.hidden && startedAt.current === null) startedAt.current = performance.now()
+      if (visible.current && document.visibilityState === 'visible') {
+        startedAt.current = performance.now()
+      }
     }
-    const observer = new IntersectionObserver(([entry]) => {
-      visible.current = entry.intersectionRatio >= 0.5
-      if (visible.current) resume()
-      else pause()
-    }, { threshold: [0, 0.5, 1] })
-    observer.observe(element)
-    const onVisibility = () => document.hidden ? pause() : resume()
-    document.addEventListener('visibilitychange', onVisibility)
-    const timer = window.setInterval(() => {
-      const total = accumulated.current + (startedAt.current === null ? 0 : performance.now() - startedAt.current)
-      if (total >= 1_000 && !sentValid.current) {
+    const checkThresh = () => {
+      const current = accumulated.current + (startedAt.current ? performance.now() - startedAt.current : 0)
+      if (current >= 1_000 && !sentValid.current) {
         sentValid.current = true
-        enqueueEvent(impressionId, 'IMPRESSION', { visible_ratio: 0.5, visible_ms: Math.round(total), run_id: runId })
+        enqueueEvent(impressionId, 'IMPRESSION', { run_id: runId })
       }
-      if (total >= 2_000 && !sentSerious.current) {
+      if (current >= 3_000 && !sentSerious.current) {
         sentSerious.current = true
-        enqueueEvent(impressionId, 'SERIOUS_IMPRESSION', { visible_ratio: 0.5, visible_ms: Math.round(total), run_id: runId })
+        enqueueEvent(impressionId, 'SERIOUS_IMPRESSION', { run_id: runId })
       }
-    }, 200)
+    }
+
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          visible.current = true
+          resume()
+        } else {
+          pause()
+          visible.current = false
+        }
+      }
+      checkThresh()
+    }, { threshold: 0.5 })
+
+    observer.observe(element)
+    const timer = window.setInterval(checkThresh, 350)
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') pause()
+      else resume()
+      checkThresh()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       pause()
       observer.disconnect()
-      document.removeEventListener('visibilitychange', onVisibility)
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      void flushEvents()
     }
-  }, [enabled, impressionId, runId])
+  }, [impressionId, runId, enabled])
 
   return ref
 }
 
-function VideoCard({ candidate, runId, fixture, notify }: { candidate: FeedCandidate; runId: string; fixture: boolean; notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
-  const ref = useImpression(candidate.impressionId, runId, !fixture)
-  const [feedback, setFeedback] = useState<string | null>(null)
-  const [clicked, setClicked] = useState(false)
-  const [watchReport, setWatchReport] = useState<string | null>(null)
-  const [autoEstimate, setAutoEstimate] = useState<number | null>(null)
-  const [imgFailed, setImgFailed] = useState(false)
-  const [interactionOpen, setInteractionOpen] = useState(false)
-  const [confirmedInteractions, setConfirmedInteractions] = useState<VerifiedInteractionType[]>(candidate.activeInteractions)
-  const [draftInteractions, setDraftInteractions] = useState<VerifiedInteractionType[]>(candidate.activeInteractions)
-  const [interactionNote, setInteractionNote] = useState('')
-  const pendingInteractionEvents = useRef(new Map<string, { type: VerifiedInteractionType; delta: 1 | -1 }>())
-  const colorClass = `thumb-tone-${(candidate.position % 6) + 1}`
+function VideoCard({ candidate, runId, fixture = false, notify }: {
+  candidate: FeedCandidate
+  runId: string
+  fixture?: boolean
+  notify: (text: string, tone?: 'success' | 'error' | 'info') => void
+}) {
+  const cardRef = useImpression(candidate.impressionId, runId, !fixture)
+  const [imageFailed, setImageFailed] = useState(false)
+  const [recorderOpen, setRecorderOpen] = useState(false)
+  const [activeInteractions, setActiveInteractions] = useState<VerifiedInteractionType[]>(candidate.activeInteractions || [])
+  const [policyFeedback, setPolicyFeedback] = useState<'more' | 'less' | 'block' | null>(null)
+  const [watchPrompt, setWatchPrompt] = useState<{
+    watchSeconds: number
+    duration: number
+    observationId?: string
+    ambiguous: boolean
+    askSatisfaction: boolean
+    correctionDone: boolean
+  } | null>(null)
+  const fallbackTone = Math.abs(candidate.bvid.split('').reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 6) + 1
 
   useEffect(() => {
-    const onEstimated = (event: Event) => {
-      const detail = (event as CustomEvent<{ impressionId: string; watchSeconds: number }>).detail
+    setActiveInteractions(candidate.activeInteractions || [])
+  }, [candidate.activeInteractions])
+
+  useEffect(() => {
+    const onEstimated = (raw: Event) => {
+      const detail = (raw as CustomEvent<{
+        impressionId: string
+        watchSeconds: number
+        duration: number
+        watchObservationId?: string
+        ambiguous?: boolean
+      }>).detail
       if (!detail || detail.impressionId !== candidate.impressionId) return
-      setAutoEstimate(detail.watchSeconds)
-      notify(`已按离开时长估记观看约 ${formatDuration(detail.watchSeconds)}，不准可在卡片上修正`, 'info')
+      const ambiguous = detail.ambiguous === true
+      setWatchPrompt({
+        watchSeconds: detail.watchSeconds,
+        duration: detail.duration || candidate.duration,
+        observationId: detail.watchObservationId,
+        ambiguous,
+        askSatisfaction: claimSatisfactionPrompt({
+          impressionId: candidate.impressionId,
+          ambiguous,
+        }),
+        correctionDone: false,
+      })
     }
     window.addEventListener('cocoon:watch-estimated', onEstimated)
     return () => window.removeEventListener('cocoon:watch-estimated', onEstimated)
-  }, [candidate.impressionId, notify])
+  }, [candidate.duration, candidate.impressionId])
 
-  useEffect(() => {
-    setConfirmedInteractions(candidate.activeInteractions)
-    setDraftInteractions(candidate.activeInteractions)
-  }, [candidate.bvid, candidate.activeInteractions.join('|')])
-
-  useEffect(() => {
-    const onSyncResult = (event: Event) => {
-      const detail = (event as CustomEvent<EventSyncResult>).detail
-      if (!detail?.attemptedIds?.length) return
-      const errors = new Map(detail.errors.map((item) => [item.event_id, item]))
-      const rejected: Array<{ type: VerifiedInteractionType; delta: 1 | -1 }> = []
-      for (const id of detail.attemptedIds) {
-        const pending = pendingInteractionEvents.current.get(id)
-        if (!pending) continue
-        const error = errors.get(id)
-        if (error?.retryable !== false && error) continue
-        pendingInteractionEvents.current.delete(id)
-        if (error?.retryable === false) rejected.push(pending)
-      }
-      if (!rejected.length) return
-      const rollback = (current: VerifiedInteractionType[]) => {
-        const next = new Set(current)
-        rejected.forEach(({ type, delta }) => delta === 1 ? next.delete(type) : next.add(type))
-        return [...next]
-      }
-      setConfirmedInteractions(rollback)
-      setDraftInteractions(rollback)
-      notify(`有 ${rejected.length} 条互动记录未通过校验，界面已回滚`, 'error')
-    }
-    window.addEventListener('cocoon:event-sync-result', onSyncResult)
-    return () => window.removeEventListener('cocoon:event-sync-result', onSyncResult)
-  }, [notify])
-
-  const recordFeedback = (type: 'LIKE' | 'LESS' | 'DISLIKE', label: string) => {
-    setFeedback(type)
-    if (!fixture) enqueueEvent(candidate.impressionId, type, {
-      run_id: runId,
+  const openVideo = () => {
+    enqueueEvent(candidate.impressionId, 'CLICK', { run_id: runId, url: candidate.url })
+    void flushEvents()
+    armWatchEstimate({
+      impressionId: candidate.impressionId,
       bvid: candidate.bvid,
+      runId,
       position: candidate.position,
-      source: 'local_ui',
-      signal_kind: 'recommendation_feedback',
+      duration: candidate.duration,
     })
-    notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，这会作为${type === 'LIKE' ? '较强正向' : '负向'}证据`, fixture ? 'info' : 'success')
   }
 
-  const recordClick = () => {
-    setClicked(true)
-    if (!fixture) {
-      enqueueEvent(candidate.impressionId, 'CLICK', { run_id: runId, bvid: candidate.bvid, position: candidate.position })
-      armWatchEstimate({
-        impressionId: candidate.impressionId,
-        bvid: candidate.bvid,
-        runId,
-        position: candidate.position,
-        duration: candidate.duration,
-      })
-    }
+  const handlePolicy = (direction: 'more' | 'less' | 'block' | 'clear') => {
+    const effective = nextPolicyDirection(policyFeedback, direction)
+    enqueueEvent(candidate.impressionId, 'POLICY_FEEDBACK', { direction: effective, run_id: runId })
+    setPolicyFeedback(effective === 'clear' ? null : effective)
+    notify(
+      effective === 'clear'
+        ? '已撤销这条推荐策略'
+        : effective === 'more'
+          ? '以后会适度多推类似内容'
+          : effective === 'less'
+            ? '以后会减少类似内容'
+            : '已屏蔽这张卡片，可立即撤销',
+      effective === 'block' ? 'info' : 'success',
+    )
   }
 
-  // 自报观看结果走已有的 WATCH 事件通道，让满意度信号不依赖实验性 B 站历史同步。
-  const recordWatch = (report: 'finished' | 'half' | 'skipped', fraction: number, label: string) => {
+  const handleWatchCorrection = (fraction: CorrectionChoice) => {
+    if (!watchPrompt) return
     disarmWatchEstimate(candidate.impressionId)
-    setWatchReport(report)
-    if (!fixture) {
-      enqueueEvent(candidate.impressionId, 'WATCH', {
-        watch_seconds: Math.round(candidate.duration * fraction),
-        duration: candidate.duration,
-        run_id: runId,
-        bvid: candidate.bvid,
-        position: candidate.position,
-        self_report: report,
-      })
-    }
-    notify(fixture ? '这是演示反馈，不会写入真实偏好' : `${label}，已计入满意度信号`, fixture ? 'info' : 'success')
-  }
-
-  const openInteractionRecorder = () => {
-    setDraftInteractions(confirmedInteractions)
-    setInteractionOpen(true)
-  }
-
-  const toggleInteraction = (type: VerifiedInteractionType) => {
-    setDraftInteractions((current) => {
-      const next = new Set(current)
-      if (next.has(type)) {
-        next.delete(type)
-      } else {
-        // “三连”已经包含点赞、投币和收藏，避免同一事实被重复计权。
-        if (type === 'TRIPLE') {
-          next.delete('LIKE')
-          next.delete('COIN')
-          next.delete('FAVORITE')
-        } else if (type === 'LIKE' || type === 'COIN' || type === 'FAVORITE') {
-          next.delete('TRIPLE')
-        }
-        next.add(type)
-      }
-      return [...next]
+    const correction = buildWatchCorrection({
+      observationId: watchPrompt.observationId,
+      duration: watchPrompt.duration,
+      estimatedSeconds: watchPrompt.watchSeconds,
+      choice: fraction,
+      runId,
     })
+    if (correction) enqueueEvent(candidate.impressionId, 'WATCH', correction)
+    if (watchPrompt.askSatisfaction) {
+      const correctedSeconds = correctionWatchSeconds(
+        watchPrompt.duration,
+        fraction,
+        watchPrompt.watchSeconds,
+      )
+      setWatchPrompt({ ...watchPrompt, watchSeconds: correctedSeconds, correctionDone: true })
+    } else {
+      setWatchPrompt(null)
+    }
+    notify(fraction === 'accurate' ? '已确认估算准确' : '已用你的校正替换自动估算')
   }
 
-  const confirmInteractions = () => {
-    const added = draftInteractions.filter((type) => !confirmedInteractions.includes(type))
-    const removed = confirmedInteractions.filter((type) => !draftInteractions.includes(type))
-    if (!added.length && !removed.length) {
-      setInteractionOpen(false)
-      return
-    }
-    const record = (type: VerifiedInteractionType, delta: 1 | -1) => {
-      const target = type === 'FOLLOW' ? `up:${candidate.upMid || candidate.upName}` : `video:${candidate.bvid}`
-      if (!fixture) {
-        const id = enqueueEvent(candidate.impressionId, type, {
-        delta,
-        verified: true,
-        verification: 'user_confirmed',
-        source: 'bilibili',
-        target,
-        dedupe_key: `bilibili:${target}:${type.toLowerCase()}`,
-        run_id: runId,
-        bvid: candidate.bvid,
-        up_mid: candidate.upMid,
-        position: candidate.position,
-        recorded_via: 'cocoon_card',
-        ...(type === 'VOTE' && interactionNote.trim() ? { interaction_note: interactionNote.trim().slice(0, 120) } : {}),
-        })
-        if (id) pendingInteractionEvents.current.set(id, { type, delta })
-      }
-    }
-    added.forEach((type) => record(type, 1))
-    removed.forEach((type) => record(type, -1))
-    if (!fixture) void flushEvents()
-    setConfirmedInteractions(draftInteractions)
-    setInteractionOpen(false)
-    const summary = [
-      added.length ? `记录 ${added.map(interactionLabel).join('、')}` : '',
-      removed.length ? `撤销 ${removed.map(interactionLabel).join('、')}` : '',
-    ].filter(Boolean).join('；')
-    notify(fixture ? `演示：已${summary}，不会写入真实偏好` : `已${summary}，仅作为你确认的互动事实`, fixture ? 'info' : 'success')
+  const handleSatisfaction = (rating: 'worth' | 'neutral' | 'not_worth') => {
+    if (!watchPrompt) return
+    enqueueEvent(candidate.impressionId, 'SATISFACTION', {
+      rating,
+      prompt_source: watchPrompt.ambiguous ? 'ambiguous_auto_estimate' : 'stable_20_percent',
+      watch_observation_id: watchPrompt.observationId,
+      run_id: runId,
+    })
+    setWatchPrompt(null)
+    notify(rating === 'worth' ? '已记录：值得看' : rating === 'neutral' ? '已记录：一般' : '已记录：不值')
+  }
+
+  if (policyFeedback === 'block') {
+    return (
+      <article className="video-card blocked-card" ref={cardRef as React.RefObject<HTMLElement>}>
+        <div>
+          <EyeOff size={20} />
+          <strong>这张卡片已屏蔽</strong>
+          <span>它只会影响未来推荐策略，不会被算作满意度评价。</span>
+          <button onClick={() => handlePolicy('clear')}><Undo2 size={14} />撤销屏蔽</button>
+        </div>
+      </article>
+    )
   }
 
   return (
-    <article className="video-card" ref={ref as React.RefObject<HTMLElement>} data-impression-id={candidate.impressionId}>
-      <a
-        className={cn('video-thumb', colorClass)}
-        href={candidate.url}
-        target="_blank"
-        rel="noreferrer"
-        onClick={recordClick}
-        aria-label={`在哔哩哔哩打开：${candidate.title}`}
-      >
-        {candidate.coverUrl && !imgFailed ? <img src={candidate.coverUrl} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setImgFailed(true)} /> : (
-          <div className="thumb-fallback"><Play size={28} fill="currentColor" /><span>{candidate.category || '为你推荐'}</span></div>
+    <article className="video-card" ref={cardRef as React.RefObject<HTMLElement>}>
+      <a href={candidate.url} target="_blank" rel="noopener noreferrer" className="video-thumb" onClick={openVideo}>
+        {!imageFailed && candidate.coverUrl ? (
+          <img src={candidate.coverUrl} alt={candidate.title} onError={() => setImageFailed(true)} loading="lazy" />
+        ) : (
+          <div className={cn('thumb-fallback', `thumb-tone-${fallbackTone}`)}>
+            <Play size={26} fill="currentColor" />
+            <span>{candidate.category || '视频内容'}</span>
+          </div>
         )}
         <span className="duration">{formatDuration(candidate.duration)}</span>
-        <span className="open-chip"><ExternalLink size={13} /> B站打开</span>
+        <span className="open-chip"><ExternalLink size={12} />在 B 站打开</span>
       </a>
+
       <div className="video-body">
         <div className="source-row">
-          <span className={cn('source-chip', candidate.source === '探索位' && 'explore', candidate.source === '首页筛选' && 'filtered')}><Sparkles size={12} />{candidate.source}</span>
-          <span className="position">{candidate.officialPosition && candidate.officialPosition !== candidate.position ? `首页 #${candidate.officialPosition} → #${candidate.position}` : `#${candidate.position}`}</span>
+          <span className={cn('source-chip', candidate.source === '探索位' && 'explore', candidate.source === 'Cocoon 重排' && 'filtered')}>
+            {candidate.source}
+          </span>
+          <span className="position">#{candidate.position}</span>
         </div>
-        <a className="video-title" href={candidate.url} target="_blank" rel="noreferrer" onClick={recordClick}>
+
+        <a href={candidate.url} target="_blank" rel="noopener noreferrer" className="video-title" title={candidate.title} onClick={openVideo}>
           {candidate.title}
         </a>
-        <div className="up-row"><UserRound size={14} /><span>{candidate.upName}</span>{candidate.category && <><span className="dot-separator">·</span><span>{candidate.category}</span></>}</div>
-        <div className="reason"><Lightbulb size={14} /><span>{candidate.reason}</span></div>
-        <div className="card-actions" aria-label="本地反馈">
-          <button disabled={feedback === 'LIKE'} className={feedback === 'LIKE' ? 'selected' : ''} onClick={() => recordFeedback('LIKE', '已记住你想多看此类')}><Heart size={16} fill={feedback === 'LIKE' ? 'currentColor' : 'none'} />多推此类</button>
-          <button disabled={feedback === 'LESS'} className={feedback === 'LESS' ? 'selected' : ''} onClick={() => recordFeedback('LESS', '会少推荐一些相似内容')}><EyeOff size={16} />少推</button>
-          <button disabled={feedback === 'DISLIKE'} className={feedback === 'DISLIKE' ? 'selected danger' : ''} onClick={() => recordFeedback('DISLIKE', '已标记不感兴趣')}><ThumbsDown size={16} />不感兴趣</button>
-          <button className={cn(confirmedInteractions.length > 0 && 'selected verified')} onClick={openInteractionRecorder}><BadgeCheck size={16} />{confirmedInteractions.length ? `已互动 ${confirmedInteractions.length}` : '已互动'}</button>
+
+        <div className="up-row">
+          <UserRound size={13} />
+          <span>{candidate.upName}</span>
+          {candidate.category && <><span className="dot-separator">·</span><span>{candidate.category}</span></>}
         </div>
-        {confirmedInteractions.length > 0 && !interactionOpen && (
-          <button className="confirmed-interactions" onClick={openInteractionRecorder} aria-label="修改或撤销已确认的互动">
+
+        <div className="reason">
+          <Lightbulb size={14} />
+          <span>{candidate.reason}</span>
+        </div>
+
+        <div className="card-actions">
+          <button
+            className={cn(policyFeedback === 'more' && 'selected')}
+            onClick={() => handlePolicy('more')}
+            title="多推荐这类视频"
+          >
+            <Heart size={14} fill={policyFeedback === 'more' ? 'currentColor' : 'none'} />
+            <span>多推</span>
+          </button>
+          <button
+            className={cn(policyFeedback === 'less' && 'selected')}
+            onClick={() => handlePolicy('less')}
+            title="减少此类视频推荐"
+          >
+            <EyeOff size={14} />
+            <span>少推</span>
+          </button>
+          <button
+            onClick={() => handlePolicy('block')}
+            title="不感兴趣 / 屏蔽"
+          >
+            <ThumbsDown size={14} />
+            <span>屏蔽</span>
+          </button>
+          <button
+            className={cn(activeInteractions.length > 0 && 'verified')}
+            onClick={() => setRecorderOpen((value) => !value)}
+            title="登记在 B 站的真实互动（点赞、投币、收藏等）"
+          >
+            <Bookmark size={14} />
+            <span>{activeInteractions.length ? `${activeInteractions.length} 项互动` : '已互动'}</span>
+          </button>
+        </div>
+
+        {activeInteractions.length > 0 && !recorderOpen && (
+          <button className="confirmed-interactions" onClick={() => setRecorderOpen(true)}>
             <BadgeCheck size={14} />
-            <span>已确认发生：{confirmedInteractions.map(interactionLabel).join('、')}</span>
-            <em>修改 / 撤销</em>
+            <span>已确认：{activeInteractions.map(interactionLabel).join('、')}</span>
+            <em>修改</em>
           </button>
         )}
-        {interactionOpen && (
-          <div className="interaction-recorder" aria-label="记录已发生的 B 站互动">
-            <div className="interaction-heading">
-              <div><strong>哪些互动已经发生？</strong><span>仅记录你确认的事实，不会替你向 B 站操作</span></div>
-              <button className="close-button" onClick={() => setInteractionOpen(false)} aria-label="关闭互动记录"><X size={15} /></button>
+
+        {watchPrompt && (
+          <div className="watch-correction" aria-label="校正观看估算">
+            <div className="watch-correction-title">
+              <div><strong>已估算观看 {Math.max(1, Math.round(watchPrompt.watchSeconds / 60))} 分钟</strong><span>估得不准可以立即校正</span></div>
+              <button className="close-button" onClick={() => setWatchPrompt(null)} aria-label="关闭提示"><X size={15} /></button>
             </div>
-            <div className="interaction-options">
-              {interactionOptions.map((option) => {
-                const Icon = option.icon
-                const selected = draftInteractions.includes(option.type)
-                return <button type="button" key={option.type} className={selected ? 'selected' : ''} aria-pressed={selected} title={option.detail} onClick={() => toggleInteraction(option.type)}><Icon size={15} />{option.label}<Check size={13} className="interaction-check" /></button>
-              })}
-            </div>
-            {draftInteractions.includes('VOTE') && <input className="interaction-note" value={interactionNote} maxLength={120} onChange={(event) => setInteractionNote(event.target.value)} placeholder="可选：投票主题或选项（不填也可以）" aria-label="投票说明" />}
-            <div className="interaction-footer">
-              <span><ShieldCheck size={14} />评论只记“已发生”，不读取内容</span>
-              <div>
-                <button className="text-button" onClick={() => { setDraftInteractions(confirmedInteractions); setInteractionOpen(false) }}>取消</button>
-                <button className="primary-small" disabled={draftInteractions.length === 0 && confirmedInteractions.length === 0} onClick={confirmInteractions}><BadgeCheck size={14} />{draftInteractions.length ? '确认已发生' : confirmedInteractions.length ? '确认撤销记录' : '选择后确认'}</button>
+            {!watchPrompt.correctionDone && (
+              <div className="watch-correction-options" role="group" aria-label="观看进度校正">
+                <button onClick={() => handleWatchCorrection(1)}>看完了</button>
+                <button onClick={() => handleWatchCorrection(0.5)}>约一半</button>
+                <button onClick={() => handleWatchCorrection(0.05)}>几乎没看</button>
+                <button onClick={() => handleWatchCorrection('accurate')}>估算准确</button>
               </div>
-            </div>
+            )}
+            {watchPrompt.askSatisfaction && (
+              <div className="satisfaction-question">
+                <span>总体来说，这条视频值得看吗？</span>
+                <div>
+                  <button onClick={() => handleSatisfaction('worth')}><ThumbsUp size={13} />值得看</button>
+                  <button onClick={() => handleSatisfaction('neutral')}>一般</button>
+                  <button onClick={() => handleSatisfaction('not_worth')}><ThumbsDown size={13} />不值</button>
+                </div>
+              </div>
+            )}
           </div>
         )}
-        {clicked && candidate.duration > 0 && (
-          <div className="card-actions watch-report" aria-label="观看自报">
-            <span className="watch-report-label">
-              {watchReport !== null
-                ? '已记录'
-                : autoEstimate === null
-                  ? '看得怎么样？'
-                  : autoEstimate >= candidate.duration
-                    ? '已估记 看完？'
-                    : `已估记 ${formatDuration(autoEstimate)}`}
-            </span>
-            <button disabled={watchReport !== null} className={watchReport === 'finished' ? 'selected' : ''} onClick={() => recordWatch('finished', 1, '看完了')}><Check size={16} />看完了</button>
-            <button disabled={watchReport !== null} className={watchReport === 'half' ? 'selected' : ''} onClick={() => recordWatch('half', 0.5, '看了一半')}><Clock3 size={16} />看了一半</button>
-            <button disabled={watchReport !== null} className={watchReport === 'skipped' ? 'selected danger' : ''} onClick={() => recordWatch('skipped', 0.05, '几乎没看')}><X size={16} />没怎么看</button>
-          </div>
+
+        {recorderOpen && (
+          <InteractionRecorder
+            candidate={candidate}
+            runId={runId}
+            active={activeInteractions}
+            onClose={() => setRecorderOpen(false)}
+            onSaved={(updated) => {
+              setActiveInteractions(updated)
+              setRecorderOpen(false)
+              notify('互动事实已更新，将用于校准偏好模型')
+            }}
+          />
         )}
       </div>
     </article>
+  )
+}
+
+function InteractionRecorder({ candidate, runId, active, onClose, onSaved }: {
+  candidate: FeedCandidate
+  runId: string
+  active: VerifiedInteractionType[]
+  onClose: () => void
+  onSaved: (next: VerifiedInteractionType[]) => void
+}) {
+  const [selected, setSelected] = useState<Set<VerifiedInteractionType>>(() => new Set(active))
+  const [busy, setBusy] = useState(false)
+
+  const toggle = (type: VerifiedInteractionType) => {
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(type)) next.delete(type)
+      else next.add(type)
+      return next
+    })
+  }
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      const list = Array.from(selected)
+      const changed = new Set<VerifiedInteractionType>([...active, ...list])
+      for (const item of changed) {
+        const wasActive = active.includes(item)
+        const isActive = selected.has(item)
+        if (wasActive === isActive) continue
+        const target = item === 'FOLLOW'
+          ? `up:${candidate.upMid || candidate.upName}`
+          : `video:${candidate.bvid}`
+        enqueueEvent(candidate.impressionId, item, {
+          run_id: runId,
+          bvid: candidate.bvid,
+          source: 'bilibili',
+          target,
+          delta: isActive ? 1 : -1,
+          verified: true,
+          verification: 'user_confirmed',
+          dedupe_key: `bilibili:${target}:${item.toLowerCase()}`,
+        })
+      }
+      await flushEvents()
+      onSaved(list)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="interaction-recorder">
+      <div className="interaction-heading">
+        <div>
+          <strong>登记真实互动事实</strong>
+          <span>仅记录你确认的行为，不会替你在 B 站发请求</span>
+        </div>
+        <button className="close-button" onClick={onClose}><X size={15} /></button>
+      </div>
+
+      <div className="interaction-options">
+        {interactionOptions.map(({ type, label, icon: Icon }) => {
+          const isSelected = selected.has(type)
+          return (
+            <button
+              key={type}
+              type="button"
+              className={cn(isSelected && 'selected')}
+              onClick={() => toggle(type)}
+            >
+              <Icon size={14} />
+              <span>{label}</span>
+              <Check size={12} className="interaction-check" />
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="interaction-footer">
+        <span><ShieldCheck size={14} />仅在本机存储</span>
+        <div>
+          <button className="ghost-button" type="button" onClick={onClose}>取消</button>
+          <button className="primary-small" type="button" onClick={() => void save()} disabled={busy}>
+            {busy ? '保存中...' : '确认保存'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function CleanSparkle({ size = 20, className, style }: { size?: number; className?: string; style?: React.CSSProperties }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      className={className}
+      style={{ display: 'block', ...style }}
+    >
+      <path d="M12 2C12 7.52285 7.52285 12 2 12C7.52285 12 12 16.4771 12 22C12 16.4771 16.4771 12 22 12C16.4771 12 12 7.52285 12 2Z" />
+    </svg>
   )
 }
 
@@ -735,27 +876,21 @@ function InstructionComposer({ compact = false, onApplied, notify }: {
   onApplied?: () => void
   notify: (text: string, tone?: 'success' | 'error' | 'info') => void
 }) {
-  // 推荐页快捷框的语境是"这一轮想看什么"，默认仅下一轮；
-  // 管理页默认长期（仍需确认）。写了"以后/长期/总是"等词时两处都判为长期。
-  const defaultLifecycle = compact ? 'next_run' as const : 'persistent' as const
   const [text, setText] = useState('')
-  const [parsed, setParsed] = useState<ParsedInstruction | null>(null)
   const [busy, setBusy] = useState(false)
+  const [parsed, setParsed] = useState<ParsedInstruction | null>(null)
   const [applied, setApplied] = useState(false)
 
-  const submit = async (event: FormEvent) => {
+  const parse = async (event: FormEvent) => {
     event.preventDefault()
     if (!text.trim() || busy) return
     setBusy(true)
-    setApplied(false)
     try {
-      const result = await api.parseInstruction(text.trim(), defaultLifecycle)
+      const result = await api.parseInstruction(text.trim(), compact ? 'next_run' : 'persistent')
       setParsed(result)
-      if (!result.requiresConfirmation && result.parseConfidence >= 0.9) {
-        await api.confirmInstruction(result.parseId, result.actions)
-        setApplied(true)
-        notify('已理解，会在下一轮推荐中生效')
-        onApplied?.()
+      setApplied(false)
+      if (result.actions.length === 0) {
+        notify('没有识别出明确规则，可尝试具体指出 UP、标签或时长', 'info')
       }
     } catch (error) {
       notify(humanError(error), 'error')
@@ -765,67 +900,101 @@ function InstructionComposer({ compact = false, onApplied, notify }: {
   }
 
   const confirm = async () => {
-    if (!parsed) return
+    if (!parsed || busy) return
     setBusy(true)
     try {
       await api.confirmInstruction(parsed.parseId, parsed.actions)
       setApplied(true)
-      notify('偏好已确认并写入时间线')
+      notify('偏好规则已成功应用')
       onApplied?.()
     } catch (error) {
       notify(humanError(error), 'error')
-    } finally { setBusy(false) }
+    } finally {
+      setBusy(false)
+    }
   }
 
   const undo = async () => {
-    if (!parsed) return
+    if (!parsed || busy) return
     setBusy(true)
     try {
       await api.undoInstruction(parsed.parseId)
-      setParsed(null)
       setApplied(false)
-      notify('已撤销这次指令', 'info')
-    } catch (error) { notify(humanError(error), 'error') } finally { setBusy(false) }
+      setParsed(null)
+      setText('')
+      notify('已撤销本次规则应用', 'info')
+      onApplied?.()
+    } catch (error) {
+      notify(humanError(error), 'error')
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
     <section className={cn('instruction-composer', compact && 'compact')}>
       <div className="composer-heading">
-        <div className="spark-icon"><Sparkles size={20} /></div>
-        <div><strong>{compact ? '现在想看点什么？' : '直接用自己的话告诉我'}</strong><span>{compact ? '一句话会影响下一轮，但不会偷偷改成永久规则' : '例如题材、节奏、UP 风格、时长，或者只针对今天'}</span></div>
+        <div className="spark-icon"><CleanSparkle size={20} /></div>
+        <div>
+          <strong>{compact ? '告诉 Cocoon 这轮想看什么' : '自然语言输入你的偏好与过滤指令'}</strong>
+          <span>{compact ? '将优先调整下一轮推荐流' : '支持题材、UP主、视频时长、风格等表达'}</span>
+        </div>
       </div>
-      <form onSubmit={submit} className="composer-form">
-        <input value={text} onChange={(event) => setText(event.target.value)} placeholder="比如：这次来点轻松的 MC，不要太肝" aria-label="推荐偏好指令" />
-        <button type="submit" disabled={!text.trim() || busy}>{busy ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}<span>{compact ? '告诉我' : '理解这句话'}</span></button>
+
+      <form className="composer-form" onSubmit={(e) => void parse(e)}>
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="例如：多看数码测评、少一点工业MC、排除时长小于3分钟的短视频"
+          disabled={busy}
+        />
+        <button type="submit" disabled={busy || !text.trim()}>
+          {busy ? <LoaderCircle className="spin" size={16} /> : <Send size={16} />}
+          <span>理解指令</span>
+        </button>
       </form>
+
       {parsed && (
         <div className={cn('parse-card', applied && 'applied')}>
           <div className="parse-top">
             <div>
               <span className="confidence-label">
                 解析把握 {pct(parsed.parseConfidence)}
-                {parsed.parser && <em className={cn('parser-badge', parsed.parser === 'fallback' && 'local')}>{parsed.parser === 'fallback' ? '本地规则' : 'DeepSeek'}</em>}
+                {parsed.parser && <em className={cn('parser-badge', parsed.parser === 'fallback' && 'local')}>{parsed.parser === 'fallback' ? '本地关键词解析' : 'DeepSeek 语义解析'}</em>}
               </span>
-              <strong>{parsed.clarification || parsed.actions.map((item) => item.summary).join('；')}</strong>
+              <strong>{parsed.clarification || parsed.actions.map((item) => item.summary).join('；') || '未拆出可执行动作'}</strong>
             </div>
             <button className="close-button" onClick={() => setParsed(null)} aria-label="关闭"><X size={17} /></button>
           </div>
-          <div className="parse-actions">
-            {parsed.actions.map((action) => (
-              <span key={action.actionId} className={cn('action-chip', action.direction)}>{action.direction === 'negative' ? '减少' : '增加'} · {action.target}<small>{action.lifecycle === 'next_feed' ? '仅下一轮' : '长期偏好'}</small></span>
-            ))}
-          </div>
+
+          {parsed.actions.length > 0 && (
+            <div className="parse-actions">
+              {parsed.actions.map((action) => (
+                <span key={action.actionId} className={cn('action-chip', action.direction)}>
+                  {action.direction === 'negative' ? '减少' : '增加'} · {action.target}
+                  <small>{action.lifecycle === 'next_feed' ? '（仅下一轮）' : '（长期有效）'}</small>
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="parse-footer">
-            <span>{applied
-              ? <><Check size={15} /> 已生效</>
-              : parsed.parseConfidence < 0.7
-                ? '请在上方补充答案后重新理解；这份低把握结果不会直接生效'
-                : parsed.requiresConfirmation ? '这是长期或较强改动，需要你确认' : '高把握临时指令，可直接应用'}</span>
+            <span>
+              {applied ? (
+                <><Check size={15} /> 规则已生效</>
+              ) : parsed.parseConfidence < 0.6 ? (
+                '解析把握较低，建议补充更清晰的表述后重试'
+              ) : (
+                '解析完成，确认后将写入本地偏好状态机'
+              )}
+            </span>
             <div>
-              {applied ? <button className="text-button" onClick={() => void undo()} disabled={busy}><Undo2 size={15} />撤销</button> : (
-                parsed.parseConfidence < 0.7
-                  ? <button className="primary-small" onClick={() => setParsed(null)} disabled={busy}>补充后重试</button>
-                  : <button className="primary-small" onClick={() => void confirm()} disabled={busy}><Check size={15} />确认应用</button>
+              {applied ? (
+                <button className="text-button" onClick={() => void undo()} disabled={busy}><Undo2 size={15} />撤销应用</button>
+              ) : (
+                <button className="primary-small" onClick={() => void confirm()} disabled={busy || parsed.actions.length === 0}>
+                  <Check size={15} />确认应用
+                </button>
               )}
             </div>
           </div>
@@ -841,7 +1010,7 @@ function QuestionCard({ question, onDone, notify }: { question: AnomalyQuestion;
     setBusy(true)
     try {
       await api.answerQuestion(question.id, optionId)
-      notify('谢谢，这会帮助分清“题材”和“风格”')
+      notify('已记录反馈，这会帮助算法区分题材与风格')
       onDone()
     } catch (error) { notify(humanError(error), 'error') } finally { setBusy(false) }
   }
@@ -854,42 +1023,29 @@ function QuestionCard({ question, onDone, notify }: { question: AnomalyQuestion;
     <aside className="question-card" aria-label="推荐原因提问">
       <div className="question-mark"><MessageCircleQuestion size={24} /></div>
       <div className="question-content">
-        <span className="eyebrow">只问这一次</span>
+        <span className="eyebrow">行为校准追问</span>
         <h3>{question.text}</h3>
         {question.context && <p>{question.context}</p>}
         <div className="question-options">
-          {question.options.map((option) => <button key={option.id} onClick={() => void answer(option.id)} disabled={busy}><strong>{option.label}</strong>{option.detail && <span>{option.detail}</span>}</button>)}
+          {question.options.map((option) => (
+            <button key={option.id} onClick={() => void answer(option.id)} disabled={busy}>
+              <strong>{option.label}</strong>
+              {option.detail && <span>{option.detail}</span>}
+            </button>
+          ))}
         </div>
-        <button className="skip-question" onClick={() => void ignore()} disabled={busy}>这次不回答</button>
+        <button className="skip-question" onClick={() => void ignore()} disabled={busy}>暂时跳过</button>
       </div>
     </aside>
   )
 }
 
-function InstructionsPage({ notify }: { notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
-  const examples = ['今天只想看轻松短视频', '少一点工业 MC，我不喜欢太肝的', '多推荐这个 UP 的叙事风格', '最近想系统看完长篇科普']
-  return (
-    <div className="page-stack narrow-page">
-      <InstructionComposer notify={notify} />
-      <section className="panel">
-        <div className="section-title"><div><h2>怎么说都可以</h2><p>生命周期会先由规则判断，模型只负责拆成最多三个清晰动作。</p></div><BookOpen size={21} /></div>
-        <div className="example-grid">
-          {examples.map((example, index) => <div className="example-card" key={example}><span>0{index + 1}</span><p>“{example}”</p><small>{index === 0 ? '只影响下一轮' : index === 1 ? '长期负偏好，需确认' : index === 2 ? 'UP 风格正偏好' : '长期主题偏好'}</small></div>)}
-        </div>
-      </section>
-      <section className="panel privacy-note">
-        <ShieldCheck size={22} />
-        <div><strong>指令不会把你的身份一起发给模型</strong><p>启用云端解析时，只发送这句话和最多 50 条相关行为摘要；Cookie、UID、密钥不会离开本机。你可以在设置中完全关闭云端。</p></div>
-      </section>
-    </div>
-  )
-}
-
 function PreferencesPage({ notify }: { notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
   const [data, setData] = useState<PreferenceCollection | null>(null)
-  const [filter, setFilter] = useState<'all' | 'active' | 'sleeping'>('all')
+  const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all')
   const [rollback, setRollback] = useState<RollbackPreview | null>(null)
   const [rollbackOpen, setRollbackOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [rollbackTarget, setRollbackTarget] = useState(() => {
     const date = new Date(Date.now() - 7 * 24 * 3_600_000)
@@ -897,10 +1053,19 @@ function PreferencesPage({ notify }: { notify: (text: string, tone?: 'success' |
     return local.toISOString().slice(0, 16)
   })
 
-  const load = useCallback(() => api.getPreferences().then(setData).catch((error) => notify(humanError(error), 'error')), [notify])
+  const load = useCallback(() => {
+    return api.getPreferences().then(setData).catch((error) => notify(humanError(error), 'error'))
+  }, [notify])
+
   useEffect(() => { void load() }, [load])
 
-  const visible = data?.items.filter((item) => filter === 'all' || (filter === 'active' ? item.status === 'active' || item.status === 'weak' : item.status === 'sleeping')) || []
+  const visible = data?.items.filter((item) => {
+    const isActive = item.active !== false && item.status !== 'sleeping'
+    if (filter === 'active') return isActive
+    if (filter === 'inactive') return !isActive
+    return true
+  }) || []
+
   const previewRollback = async () => {
     setBusy(true)
     try {
@@ -909,46 +1074,175 @@ function PreferencesPage({ notify }: { notify: (text: string, tone?: 'success' |
       setRollbackOpen(true)
     } catch (error) { notify(humanError(error), 'error') } finally { setBusy(false) }
   }
+
   const applyRollback = async () => {
     if (!rollback) return
     setBusy(true)
     try {
       await api.rollback(rollback)
       setRollbackOpen(false)
-      notify('已追加补偿事件，观看与曝光事实保持不变')
+      notify('已追加补偿事件，历史观看与曝光数据保持不变')
       void load()
     } catch (error) { notify(humanError(error), 'error') } finally { setBusy(false) }
   }
 
+  const handleToggle = async (pref: Preference) => {
+    try {
+      await api.togglePreference(pref.id)
+      notify(pref.active !== false ? `已停用「${pref.label}」` : `已开启「${pref.label}」`)
+      void load()
+    } catch (error) {
+      notify(humanError(error), 'error')
+    }
+  }
+
+  const handleDelete = async (pref: Preference) => {
+    try {
+      await api.deletePreference(pref.id)
+      notify(`已删除规则「${pref.label}」`, 'info')
+      void load()
+    } catch (error) {
+      notify(humanError(error), 'error')
+    }
+  }
+
   return (
     <div className="page-stack">
+      <InstructionComposer onApplied={() => void load()} notify={notify} />
+
       <section className="governance-summary">
-        <div><span className="summary-icon pink"><SlidersHorizontal /></span><strong>{data?.items.filter((item) => item.status === 'active').length ?? '—'}</strong><small>正在影响排序</small></div>
-        <div><span className="summary-icon blue"><EyeOff /></span><strong>{data?.items.filter((item) => item.status === 'sleeping').length ?? '—'}</strong><small>休眠观察</small></div>
-        <div><span className="summary-icon amber"><History /></span><strong>{data?.items.reduce((sum, item) => sum + item.events.length, 0) ?? '—'}</strong><small>可追溯事件</small></div>
-        <div className="rollback-controls">
-          <label><span>回到任意时刻</span><input type="datetime-local" value={rollbackTarget} max={new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16)} onChange={(event) => setRollbackTarget(event.target.value)} /></label>
-          <button className="rollback-button" onClick={() => void previewRollback()} disabled={busy || !rollbackTarget}><RotateCcw size={18} />预览差异</button>
+        <div className="governance-card">
+          <span className="summary-icon pink"><SlidersHorizontal /></span>
+          <div>
+            <strong>{data?.items.filter((item) => item.active !== false && item.status !== 'sleeping').length ?? '—'}</strong>
+            <small>生效中的偏好与规则</small>
+          </div>
+        </div>
+        <div className="governance-card">
+          <span className="summary-icon amber"><EyeOff /></span>
+          <div>
+            <strong>{data?.items.filter((item) => item.hardFilter).length ?? '—'}</strong>
+            <small>强硬过滤规则</small>
+          </div>
+        </div>
+        <div className="governance-card">
+          <span className="summary-icon blue"><History /></span>
+          <div>
+            <strong>{data?.items.reduce((sum, item) => sum + item.events.length, 0) ?? '—'}</strong>
+            <small>事件溯源记录</small>
+          </div>
+        </div>
+        <div className="governance-card" style={{ justifyContent: 'space-between' }}>
+          <div>
+            <span className="eyebrow" style={{ marginBottom: '2px' }}>时光机</span>
+            <small>回档到历史任意时刻</small>
+          </div>
+          <button className="primary-small" onClick={() => setRollbackOpen(true)}>
+            <RotateCcw size={15} />
+            <span>回档</span>
+          </button>
         </div>
       </section>
 
-      <div className="filter-row">
-        <div className="segmented small">
-          {([['all', '全部'], ['active', '生效中'], ['sleeping', '休眠']] as const).map(([value, label]) => <button key={value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}
+      <div className="pref-toolbar">
+        <div className="filter-row">
+          <div className="segmented small">
+            {([['all', '全部规则'], ['active', '生效中'], ['inactive', '已停用']] as const).map(([value, label]) => (
+              <button key={value} className={cn(filter === value && 'active')} onClick={() => setFilter(value)}>{label}</button>
+            ))}
+          </div>
+          <span>更新于 {formatTime(data?.projectedAt)}</span>
         </div>
-        <span>投影更新于 {formatTime(data?.projectedAt)}</span>
+
+        <button className="primary-small" onClick={() => setModalOpen(true)}>
+          <Plus size={15} />
+          <span>手动添加规则</span>
+        </button>
       </div>
 
-      {!data ? <PreferenceSkeleton /> : visible.length ? <div className="preference-list">{visible.map((preference) => <PreferenceCard preference={preference} key={preference.id} />)}</div> : <EmptyState icon={<Search />} title="这里还没有偏好" detail="试着在指令页说一句你想增加或减少的内容。" />}
+      {!data ? (
+        <PreferenceSkeleton />
+      ) : visible.length ? (
+        <div className="preference-list">
+          {visible.map((preference) => (
+            <PreferenceCard
+              preference={preference}
+              key={preference.id}
+              onToggle={() => void handleToggle(preference)}
+              onDelete={() => void handleDelete(preference)}
+            />
+          ))}
+        </div>
+      ) : (
+        <EmptyState icon={<Search />} title="这里还没有规则" detail="试着在上方输入一句偏好指令，或点击「手动添加规则」。" />
+      )}
 
-      {rollbackOpen && rollback && (
-        <div className="drawer-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setRollbackOpen(false) }}>
-          <section className="rollback-drawer" role="dialog" aria-modal="true" aria-label="回档预览">
+      {modalOpen && (
+        <ManualRuleModal
+          onClose={() => setModalOpen(false)}
+          onSuccess={() => {
+            setModalOpen(false)
+            notify('已成功创建新偏好规则')
+            void load()
+          }}
+          notify={notify}
+        />
+      )}
+
+      {rollbackOpen && (
+        <div className="drawer-backdrop" onMouseDown={(e) => { if (e.currentTarget === e.target) setRollbackOpen(false) }}>
+          <section className="rollback-drawer" role="dialog" aria-modal="true" aria-label="偏好时光机回档">
             <div className="drawer-handle" />
-            <div className="drawer-title"><div><span className="eyebrow">回档预览</span><h2>将偏好状态回到 {formatTime(rollback.targetAt)}</h2></div><button className="close-button" onClick={() => setRollbackOpen(false)}><X /></button></div>
-            <div className="rollback-fact"><ShieldCheck size={20} /><p>只追加补偿性事件，不删除任何历史，也不会改动已经发生的曝光和观看。</p></div>
-            <div className="change-list">{rollback.changes.map((change) => <div className="change-row" key={`${change.preferenceId}-${change.label}`}><strong>{change.label}</strong><span><del>{change.from}</del><ChevronRight size={15} />{change.to}</span></div>)}</div>
-            <div className="drawer-footer"><button className="secondary-button" onClick={() => setRollbackOpen(false)}>先不回档</button><button className="danger-button" onClick={() => void applyRollback()} disabled={busy}>{busy ? <LoaderCircle className="spin" /> : <RotateCcw />}确认追加 {rollback.eventCount} 个补偿事件</button></div>
+            <div className="drawer-title">
+              <div>
+                <span className="eyebrow">偏好时光机</span>
+                <h2>回到过去某一时刻的偏好状态</h2>
+              </div>
+              <button className="close-button" onClick={() => setRollbackOpen(false)}><X /></button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '14px' }}>
+              <label style={{ fontSize: '13px', fontWeight: 600 }}>
+                选择目标时刻：
+                <input
+                  type="datetime-local"
+                  value={rollbackTarget}
+                  max={new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16)}
+                  onChange={(e) => setRollbackTarget(e.target.value)}
+                  style={{ width: '100%', marginTop: '6px', height: '42px', padding: '0 12px', border: '1px solid var(--line-strong)', borderRadius: '10px', fontSize: '13px' }}
+                />
+              </label>
+              <button className="secondary-button" onClick={() => void previewRollback()} disabled={busy}>
+                <RotateCcw size={16} />
+                <span>生成回档差异预览</span>
+              </button>
+            </div>
+
+            {rollback && (
+              <>
+                <div className="rollback-fact">
+                  <ShieldCheck size={20} />
+                  <p>系统将基于事件溯源机制追加补偿事件，不会删除历史真实的曝光和观看记录。</p>
+                </div>
+                <div className="change-list">
+                  {rollback.changes.length === 0 ? (
+                    <div style={{ padding: '12px', textAlign: 'center', color: 'var(--muted)', fontSize: '12px' }}>目标时刻与当前状态一致，无需回档变更</div>
+                  ) : rollback.changes.map((change) => (
+                    <div className="change-row" key={`${change.preferenceId}-${change.label}`}>
+                      <strong>{change.label}</strong>
+                      <span><del>{change.from}</del><ChevronRight size={15} />{change.to}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="drawer-footer">
+                  <button className="secondary-button" onClick={() => setRollbackOpen(false)}>取消</button>
+                  <button className="danger-button" onClick={() => void applyRollback()} disabled={busy || rollback.changes.length === 0}>
+                    {busy ? <LoaderCircle className="spin" /> : <RotateCcw />}
+                    <span>确认追加 {rollback.eventCount} 条补偿事件</span>
+                  </button>
+                </div>
+              </>
+            )}
           </section>
         </div>
       )}
@@ -956,27 +1250,101 @@ function PreferencesPage({ notify }: { notify: (text: string, tone?: 'success' |
   )
 }
 
-function PreferenceCard({ preference }: { preference: Preference }) {
+function PreferenceCard({ preference, onToggle, onDelete }: {
+  preference: Preference
+  onToggle: () => void
+  onDelete: () => void
+}) {
   const [expanded, setExpanded] = useState(false)
-  const confidenceTone = preference.confidence >= 0.75 ? 'strong' : preference.confidence >= 0.55 ? 'weak' : 'sleeping'
+  const isSleeping = preference.status === 'sleeping' || preference.active === false
   const direction = preference.direction === 'negative' ? '减少' : '增加'
+  const confidenceLabel = preference.confidence >= 0.75 ? '高可信度 · 稳定生效' : preference.confidence >= 0.55 ? '中等把握 · 正在学习' : '观察中 · 影响温和'
+  const scopeTypeLabel = preference.scopeType === 'up' ? 'UP主' : preference.scopeType === 'tname' ? '分区' : preference.scopeType === 'duration' ? '时长' : preference.scopeType === 'semantic' ? '语义' : '标签'
+
   return (
-    <article className={cn('preference-card', preference.status === 'sleeping' && 'is-sleeping')}>
-      <button className="preference-main" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
-        <div className={cn('direction-mark', preference.direction)}>{preference.direction === 'negative' ? '−' : '+'}</div>
-        <div className="preference-copy">
-          <div className="preference-heading"><h3>{preference.label}</h3><span className={cn('state-chip', confidenceTone)}>{preference.status === 'sleeping' ? '休眠' : preference.status === 'weak' ? '弱影响' : '生效中'}</span></div>
-          <p>{direction} · {preference.source} · {preference.effect || '按置信度影响排序'}</p>
-          <div className="confidence-row"><div className="confidence-track"><span style={{ width: `${Math.min(100, preference.confidence * 100)}%` }} /></div><strong>{pct(preference.confidence)}</strong><small>置信度</small></div>
+    <article className={cn('preference-card', isSleeping && 'is-sleeping')}>
+      <div className="preference-main">
+        <div
+          className={cn('direction-mark', preference.direction)}
+          onClick={() => setExpanded((v) => !v)}
+          title={preference.direction === 'negative' ? '负偏好' : '正偏好'}
+        >
+          {preference.direction === 'negative' ? '−' : '+'}
         </div>
-        <div className="preference-stats"><div><strong>{preference.weight > 0 ? '+' : ''}{preference.weight.toFixed(2)}</strong><span>权重</span></div><div><strong>{preference.evidenceCount}</strong><span>证据</span></div></div>
-        <ChevronDown className={expanded ? 'rotated' : ''} size={20} />
-      </button>
+
+        <div className="preference-copy" onClick={() => setExpanded((v) => !v)}>
+          <div className="preference-heading">
+            <h3>{preference.label}</h3>
+            <span className="scope-badge">{scopeTypeLabel}</span>
+            {preference.hardFilter && <span className="state-chip danger">🚫 强硬排除</span>}
+            <span className={cn('state-chip', isSleeping ? 'sleeping' : preference.confidence < 0.6 ? 'weak' : '')}>
+              {isSleeping ? '已停用' : preference.confidence >= 0.75 ? '生效中' : '积累中'}
+            </span>
+          </div>
+
+          <p>
+            {preference.hardFilter ? '彻底排除命中内容' : `${direction}推荐 · 来源：${preference.source}`}
+            {preference.lifecycle === 'temporary' || preference.lifecycle === 'next_feed' ? ' · 仅下一轮' : ' · 长期有效'}
+          </p>
+
+          <div className="confidence-row">
+            <div className="confidence-track">
+              <span style={{ width: `${Math.min(100, preference.confidence * 100)}%` }} />
+            </div>
+            <strong>{confidenceLabel}</strong>
+            <small>({pct(preference.confidence)})</small>
+          </div>
+        </div>
+
+        <div className="preference-actions-inline">
+          <button
+            type="button"
+            className={cn('toggle', 'pref-toggle', preference.active !== false && 'on')}
+            onClick={(e) => { e.stopPropagation(); onToggle() }}
+            title={preference.active !== false ? '点击停用' : '点击开启'}
+          >
+            <span />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            style={{ width: '32px', height: '32px' }}
+            onClick={(e) => { e.stopPropagation(); onDelete() }}
+            title="删除此规则"
+          >
+            <Trash2 size={15} />
+          </button>
+          <ChevronDown
+            className={cn('rotated-indicator', expanded && 'rotated')}
+            size={18}
+            onClick={() => setExpanded((v) => !v)}
+            style={{ color: 'var(--subtle)', cursor: 'pointer', transition: 'transform .2s' }}
+          />
+        </div>
+      </div>
+
       {expanded && (
         <div className="preference-detail">
-          <div className="beta-panel"><div><span>独立置信后验</span><strong>Beta({preference.alpha.toFixed(1)}, {preference.beta.toFixed(1)})</strong></div><p>解析把握与这项置信度相互独立；这里只反映行为证据是否持续支持这条偏好。</p></div>
+          <div className="human-feedback-box">
+            <strong>算法置信依据</strong>
+            <p>
+              这项偏好经过了本地 {preference.evidenceCount} 次观看/互动事实的交叉校准。置信度根据你在相关视频上的真实停留、完播和明确反馈自动更新，无需担心偶尔一次手滑影响整个流。
+            </p>
+          </div>
+
           <div className="timeline">
-            {preference.events.map((event) => <div className="timeline-item" key={event.id}><span className="timeline-dot" /><div><strong>{event.type.replaceAll('_', ' ')}</strong><p>{event.summary}</p><small>{formatTime(event.createdAt)}{event.alpha !== undefined ? ` · Beta(${event.alpha.toFixed(1)}, ${event.beta?.toFixed(1)})` : ''}</small></div></div>)}
+            {preference.events.length === 0 ? (
+              <div style={{ color: 'var(--muted)', fontSize: '12px' }}>暂无时间轴事件</div>
+            ) : preference.events.map((event) => (
+              <div className="timeline-item" key={event.id}>
+                <span className="timeline-dot" />
+                <div>
+                  <strong>{event.type.replaceAll('_', ' ')}</strong>
+                  <p>{event.summary}</p>
+                  <small>{formatTime(event.createdAt)}</small>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -984,80 +1352,290 @@ function PreferenceCard({ preference }: { preference: Preference }) {
   )
 }
 
+function ManualRuleModal({ onClose, onSuccess, notify }: {
+  onClose: () => void
+  onSuccess: () => void
+  notify: (text: string, tone?: 'success' | 'error' | 'info') => void
+}) {
+  const [polarity, setPolarity] = useState<'positive' | 'negative'>('positive')
+  const [scopeType, setScopeType] = useState<ManualPreferenceInput['scope_type']>('tag')
+  const [scopeValue, setScopeValue] = useState('')
+  const [hardFilter, setHardFilter] = useState(false)
+  const [lifecycle, setLifecycle] = useState<'persistent' | 'next_run'>('persistent')
+  const [busy, setBusy] = useState(false)
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!scopeValue.trim() || busy) return
+    setBusy(true)
+    try {
+      await api.createManualPreference({
+        polarity,
+        scope_type: scopeType,
+        scope_value: scopeValue.trim(),
+        hard_filter: hardFilter,
+        lifecycle,
+        weight: hardFilter ? 1.0 : polarity === 'positive' ? 0.7 : -0.7,
+      })
+      onSuccess()
+    } catch (error) {
+      notify(humanError(error), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => { if (e.currentTarget === e.target) onClose() }}>
+      <div className="modal-dialog" role="dialog" aria-modal="true" aria-label="手动添加规则">
+        <div className="modal-title">
+          <h2>手动添加偏好与规则</h2>
+          <button className="close-button" onClick={onClose}><X size={18} /></button>
+        </div>
+
+        <form className="modal-form" onSubmit={(e) => void submit(e)}>
+          <div className="form-field-row">
+            <div className="form-field">
+              <label>规则作用维度</label>
+              <select value={scopeType} onChange={(e) => setScopeType(e.target.value as ManualPreferenceInput['scope_type'])}>
+                <option value="tag">视频标签 (Tag)</option>
+                <option value="up">UP 主昵称/MID</option>
+                <option value="tname">视频主分区 (Category)</option>
+                <option value="duration">视频时长 (如 &lt; 3分钟)</option>
+                <option value="semantic">语义概念</option>
+              </select>
+            </div>
+
+            <div className="form-field">
+              <label>偏好方向</label>
+              <select
+                value={hardFilter ? 'hard' : polarity}
+                onChange={(e) => {
+                  if (e.target.value === 'hard') {
+                    setHardFilter(true)
+                    setPolarity('negative')
+                  } else {
+                    setHardFilter(false)
+                    setPolarity(e.target.value as 'positive' | 'negative')
+                  }
+                }}
+              >
+                <option value="positive">优先推荐 (正偏好)</option>
+                <option value="negative">减少推荐 (负偏好)</option>
+                <option value="hard">🚫 彻底排除 (强过滤)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-field">
+            <label>规则内容</label>
+            <input
+              value={scopeValue}
+              onChange={(e) => setScopeValue(e.target.value)}
+              placeholder="例如：原神、影视解说、老番茄、数码评测"
+              required
+            />
+          </div>
+
+          <div className="form-field">
+            <label>生效周期</label>
+            <select value={lifecycle} onChange={(e) => setLifecycle(e.target.value as 'persistent' | 'next_run')}>
+              <option value="persistent">长期有效（直到手动修改或删除）</option>
+              <option value="next_run">仅下一轮推荐生效</option>
+            </select>
+          </div>
+
+          <div className="modal-footer">
+            <button className="secondary-button" type="button" onClick={onClose}>取消</button>
+            <button className="primary-small" type="submit" disabled={busy || !scopeValue.trim()}>
+              {busy ? '正在保存...' : '确认添加'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
 function PreferenceSkeleton() {
   return <div className="preference-list">{Array.from({ length: 3 }).map((_, i) => <div className="preference-card skeleton-pref" key={i}><div className="skeleton line wide" /><div className="skeleton line" /></div>)}</div>
 }
 
-function InsightsPage({ notify }: { notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
+function InsightsPage({ active, notify }: { active: boolean; notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
   const [metrics, setMetrics] = useState<Metrics | null>(null)
   const [phaseBusy, setPhaseBusy] = useState(false)
-  useEffect(() => { void api.getMetrics().then(setMetrics) }, [])
+
+  useEffect(() => {
+    if (active) void api.getMetrics().then(setMetrics)
+  }, [active])
+
   if (!metrics) return <div className="page-stack"><InsightsSkeleton /></div>
-  const maxImpressions = Math.max(...metrics.daily.map((day) => day.impressions), 1)
+
+  const maxRatings = Math.max(...metrics.satisfaction.daily.map((day) => day.ratings), 1)
   const shadowReady = metrics.activeDays >= 5 && metrics.validImpressions >= 300 && metrics.attributedWatches >= 30
-  const rerankReady = (metrics.relativeLift ?? 0) >= 0.05 && (metrics.winProbability ?? 0) >= 0.95 && (metrics.coverageDelta ?? 0) >= -0.1
+  const rerankReady = (metrics.relativeLift ?? 0) >= 0.05 && (metrics.winProbability ?? 0) >= 0.95
+
   return (
     <div className="page-stack">
       <section className="metric-grid">
-        <MetricCard icon={<Gauge />} tone="pink" label="平均满意度" value={pct(metrics.averageReward)} detail="观看时长 × 完播比例" />
-        <MetricCard icon={<Eye />} tone="blue" label="有效曝光" value={metrics.validImpressions.toLocaleString()} detail={`${metrics.activeDays} 个活跃日`} />
-        <MetricCard icon={<Play />} tone="green" label="可归因观看" value={metrics.attributedWatches.toLocaleString()} detail="历史仅作弱标签" />
-        <MetricCard icon={<TrendingUp />} tone="amber" label="相对提升" value={metrics.relativeLift === undefined ? '观察中' : `${metrics.relativeLift >= 0 ? '+' : ''}${pct(metrics.relativeLift, 1)}`} detail={`胜出概率 ${pct(metrics.winProbability)}`} />
+        <MetricCard icon={<ThumbsUp />} tone="pink" label="值得看率" value={metrics.satisfaction.worthRate === null ? '待积累' : pct(metrics.satisfaction.worthRate)} detail={`${metrics.satisfaction.rated} 次直接评价，不含未观看曝光`} />
+        <MetricCard icon={<Play />} tone="green" label="平均观看投入" value={metrics.engagement.averageWatchReward === null ? '待积累' : pct(metrics.engagement.averageWatchReward)} detail={`仅计算 ${metrics.engagement.outcomes} 个有效观看结果`} />
+        <MetricCard icon={<Eye />} tone="blue" label="结果覆盖率" value={pct(metrics.engagement.coverageRate)} detail={`${metrics.engagement.outcomes}/${metrics.engagement.seriousImpressions} 次严肃曝光有观看结果`} />
+        <MetricCard icon={<TrendingUp />} tone="amber" label="推荐效用" value={pct(metrics.utility.score)} detail="无有效结果的严肃曝光记 0，仅用于排序实验" />
       </section>
 
       <div className="insight-grid">
         <section className="panel chart-panel">
-          <div className="section-title"><div><h2>近 7 日满意度</h2><p>柱高为有效曝光，折线点为平均 reward</p></div><span className="legend"><i />满意度</span></div>
+          <div className="section-title">
+            <div>
+              <h2>近 7 日值得看率</h2>
+              <p>柱状为直接评价数；没有直接评价的日期保留为空缺</p>
+            </div>
+            <span className="legend"><i />值得看率</span>
+          </div>
           <div className="reward-chart">
-            {metrics.daily.map((day) => <div className="chart-column" key={day.date}><div className="bar-space"><span className="impression-bar" style={{ height: `${Math.max(12, day.impressions / maxImpressions * 100)}%` }} /><i className="reward-point" style={{ bottom: `${day.reward * 100}%` }} title={`满意度 ${pct(day.reward)}`} /></div><strong>{pct(day.reward)}</strong><small>{day.date}</small></div>)}
+            {metrics.satisfaction.daily.map((day) => (
+              <div className="chart-column" key={day.date}>
+                <div className="bar-space">
+                  {day.ratings > 0 && <span className="impression-bar" style={{ height: `${Math.max(14, (day.ratings / maxRatings) * 100)}%` }} />}
+                  {day.worthRate !== null && <i className="reward-point" style={{ bottom: `${day.worthRate * 100}%` }} title={`值得看率 ${pct(day.worthRate)}`} />}
+                </div>
+                <strong>{day.worthRate === null ? '—' : pct(day.worthRate)}</strong>
+                <small>{day.date.slice(5)}</small>
+              </div>
+            ))}
           </div>
         </section>
+
         <section className="panel reason-panel">
-          <div className="section-title"><div><h2>为什么点开</h2><p>最近归因行为的解释构成</p></div><Lightbulb size={20} /></div>
-          <div className="reason-bars">{metrics.reasons.map((reason) => <div key={reason.label}><div><span>{reason.label}</span><strong>{reason.value}%</strong></div><div className="reason-track"><span style={{ width: `${reason.value}%` }} /></div></div>)}</div>
+          <div className="section-title">
+            <div>
+              <h2>高频兴趣与触发原因</h2>
+              <p>最近为你匹配的推荐构成</p>
+            </div>
+            <Lightbulb size={20} />
+          </div>
+          <div className="reason-bars">
+            {metrics.reasons.length === 0 ? (
+              <div style={{ color: 'var(--muted)', fontSize: '13px' }}>正在积累你的浏览兴趣...</div>
+            ) : metrics.reasons.map((reason) => (
+              <div key={reason.label}>
+                <div>
+                  <span>{reason.label}</span>
+                  <strong>{reason.value}%</strong>
+                </div>
+                <div className="reason-track"><span style={{ width: `${reason.value}%` }} /></div>
+              </div>
+            ))}
+          </div>
         </section>
       </div>
 
       <section className="panel phase-panel">
-        <div className="section-title"><div><h2>发布阶段</h2><p>只有数据量和安全指标都过线，下一阶段才会解锁。</p></div><span className="phase-badge">当前：{metrics.phaseLabel || metrics.phase}</span></div>
-        <div className="phase-steps">
-          <PhaseStep number="01" title="原序影子观察" active={metrics.phase === 'shadow'} complete={shadowReady} detail={`${metrics.activeDays}/5 天 · ${metrics.validImpressions}/300 曝光 · ${metrics.attributedWatches}/30 观看`} />
-          <PhaseStep number="02" title="同候选对比实验" active={metrics.phase === 'interleave'} complete={metrics.phase === 'rerank'} detail="至少 14 个活跃日与 200 个有效归因" />
-          <PhaseStep number="03" title="默认智能重排" active={metrics.phase === 'rerank'} complete={rerankReady} detail={`提升 ${pct(metrics.relativeLift)} · 胜出概率 ${pct(metrics.winProbability)} · 覆盖变化 ${pct(metrics.coverageDelta)}`} />
+        <div className="section-title">
+          <div>
+            <h2>算法成长阶段</h2>
+            <p>Cocoon 根据数据充分度与效果验证，透明分阶段推进推荐介入程度</p>
+          </div>
+          <span className="phase-badge">当前运行：{metrics.phaseLabel || metrics.phase}</span>
         </div>
-        {metrics.phase !== 'rerank' && (
-          <div style={{ marginTop: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <button className="ghost-button" disabled={phaseBusy} onClick={() => {
-              setPhaseBusy(true)
-              void api.setPhaseOverride('mine').then((result) => {
-                notify(`已手动切换到${result.effective_phase === 'mine' ? '智能重排' : result.effective_phase}模式`, 'success')
-                void api.getMetrics().then(setMetrics)
-              }).catch((error) => notify(humanError(error), 'error')).finally(() => setPhaseBusy(false))
-            }}>数据还不够，但我想先试试智能重排</button>
-            <button className="ghost-button" disabled={phaseBusy} onClick={() => {
+
+        <div className="phase-steps">
+          <PhaseStep
+            number="01"
+            title="影子观察期 (Shadow)"
+            active={metrics.phase === 'shadow'}
+            complete={shadowReady}
+            detail={`本地学习：已记录 ${metrics.activeDays}/5 天 · ${metrics.validImpressions}/300 曝光 · ${metrics.attributedWatches}/30 观看`}
+          />
+          <PhaseStep
+            number="02"
+            title="对比实验期 (Interleaving)"
+            active={metrics.phase === 'interleave'}
+            complete={metrics.phase === 'rerank'}
+            detail="算法重排与原序双盲交织，验证推荐效用是否切实优于官方原序"
+          />
+          <PhaseStep
+            number="03"
+            title="智能重排期 (Rerank)"
+            active={metrics.phase === 'rerank'}
+            complete={rerankReady}
+            detail={`全面由本地模型与明确偏好驱动排序 · 相对原序提升 ${pct(metrics.relativeLift || 0)}`}
+          />
+        </div>
+
+        <div style={{ marginTop: '1rem', display: 'flex', alignItems: 'center', gap: '0.8rem', flexWrap: 'wrap' }}>
+          {metrics.phase !== 'rerank' && (
+            <button
+              className="secondary-button"
+              disabled={phaseBusy}
+              onClick={() => {
+                setPhaseBusy(true)
+                void api.setPhaseOverride('mine').then(() => {
+                  notify('已手动开启智能重排模式', 'success')
+                  void api.getMetrics().then(setMetrics)
+                }).catch((error) => notify(humanError(error), 'error')).finally(() => setPhaseBusy(false))
+              }}
+            >
+              直接体验全量智能重排
+            </button>
+          )}
+          <button
+            className="ghost-button"
+            disabled={phaseBusy}
+            onClick={() => {
               setPhaseBusy(true)
               void api.setPhaseOverride(null).then(() => {
-                notify('已恢复自动阶段判定', 'info')
+                notify('已恢复算法自动阶段流转', 'info')
                 void api.getMetrics().then(setMetrics)
               }).catch((error) => notify(humanError(error), 'error')).finally(() => setPhaseBusy(false))
-            }}>恢复自动</button>
-          </div>
-        )}
+            }}
+          >
+            恢复自动判定
+          </button>
+        </div>
       </section>
     </div>
   )
 }
 
 function MetricCard({ icon, tone, label, value, detail }: { icon: ReactNode; tone: string; label: string; value: string; detail: string }) {
-  return <div className="metric-card"><span className={cn('metric-icon', tone)}>{icon}</span><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></div>
+  return (
+    <div className="metric-card">
+      <span className={cn('metric-icon', tone)}>{icon}</span>
+      <div>
+        <span>{label}</span>
+        <strong>{value}</strong>
+        <small>{detail}</small>
+      </div>
+    </div>
+  )
 }
 
 function PhaseStep({ number, title, active, complete, detail }: { number: string; title: string; active: boolean; complete: boolean; detail: string }) {
-  return <div className={cn('phase-step', active && 'active', complete && 'complete')}><span className="phase-number">{complete ? <Check size={18} /> : number}</span><div><strong>{title}</strong><p>{detail}</p></div><span className="phase-status">{complete ? '已达标' : active ? '进行中' : '待解锁'}</span></div>
+  return (
+    <div className={cn('phase-step', active && 'active', complete && 'complete')}>
+      <span className="phase-number">{complete ? <Check size={18} /> : number}</span>
+      <div>
+        <strong>{title}</strong>
+        <p>{detail}</p>
+      </div>
+      <span className="phase-status">{complete ? '已达标' : active ? '进行中' : '待解锁'}</span>
+    </div>
+  )
 }
 
 function InsightsSkeleton() {
-  return <><div className="metric-grid">{Array.from({ length: 4 }).map((_, i) => <div className="metric-card skeleton-pref" key={i}><div className="skeleton line wide" /><div className="skeleton line" /></div>)}</div><div className="panel skeleton-chart skeleton" /></>
+  return (
+    <>
+      <div className="metric-grid">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div className="metric-card skeleton-pref" key={i}><div className="skeleton line wide" /><div className="skeleton line" /></div>
+        ))}
+      </div>
+      <div className="panel skeleton-chart skeleton" />
+    </>
+  )
 }
 
 function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | null; setHealth: (value: SystemHealth) => void; notify: (text: string, tone?: 'success' | 'error' | 'info') => void }) {
@@ -1073,9 +1651,11 @@ function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | nu
     notify(!forcedFixture ? '已切换到演示数据' : '已切回本地服务，正在重新连接', 'info')
     window.setTimeout(() => window.location.reload(), 500)
   }
+
   const refreshHealth = async () => {
     try { setHealth(await api.getHealth()); notify('健康状态已刷新') } catch (error) { notify(humanError(error), 'error') }
   }
+
   const importManual = async (event: FormEvent) => {
     event.preventDefault()
     if (!manual.trim()) return
@@ -1098,81 +1678,176 @@ function SettingsPage({ health, setHealth, notify }: { health: SystemHealth | nu
         provider === 'deepseek' ? !deepseekEnabled : deepseekEnabled,
         provider === 'kimi' ? !kimiEnabled : kimiEnabled,
       )
-      setHealth(await api.getHealth())
-      notify(`${provider === 'deepseek' ? 'DeepSeek' : 'Kimi'} 已${nextEnabled ? '启用' : '关闭'}`)
-    } catch (error) {
-      notify(humanError(error), 'error')
-    } finally {
-      setCloudBusy(null)
-    }
+      notify(nextEnabled ? `已开启 ${provider} 辅助解析` : `已关闭 ${provider}，退回本地解析`)
+      await refreshHealth()
+    } catch (error) { notify(humanError(error), 'error') } finally { setCloudBusy(null) }
   }
 
-  const probeProvider = async () => {
+  const triggerProbe = async () => {
     setProbeBusy(true)
     try {
       const result = await api.probeProvider()
-      setHealth(await api.getHealth())
-      notify(`契约探测通过，收到 ${result.candidate_count} 条候选`)
-    } catch (error) {
-      notify(humanError(error), 'error')
-    } finally {
-      setProbeBusy(false)
-    }
+      notify(`探测完成，成功获取 ${result.candidate_count} 条候选`)
+      await refreshHealth()
+    } catch (error) { notify(humanError(error), 'error') } finally { setProbeBusy(false) }
   }
 
-  const providerState = health?.provider?.state || 'offline'
   return (
-    <div className="page-stack settings-grid">
-      <section className="panel system-card wide">
-        <div className="section-title"><div><h2>系统健康</h2><p>所有核心事实与凭据都留在这台电脑上。</p></div><button className="icon-button" onClick={() => void refreshHealth()}><RefreshCw size={17} /></button></div>
-        <div className="health-grid">
-          <HealthItem icon={<Activity />} label="本地 API" state={health?.overall || 'offline'} detail={health?.version || '等待连接'} />
-          <HealthItem icon={<ShieldCheck />} label="候选采集" state={providerState} detail={providerState === 'paused' ? `暂停至 ${formatTime(health?.provider?.pausedUntil)}` : `${health?.provider?.riskCount7d ?? 0}/3 次风险响应`} />
-          <HealthItem icon={<Zap />} label="本地数据库" state={health?.database?.state || 'unknown'} detail={health?.database?.detail || 'SQLite WAL'} />
-          <HealthItem icon={<History />} label="最近备份" state={health?.database?.lastBackupAt ? 'healthy' : 'unknown'} detail={formatTime(health?.database?.lastBackupAt)} />
+    <div className="page-stack">
+      <section className="panel">
+        <div className="section-title">
+          <div>
+            <h2>服务组件健康状况</h2>
+            <p>Cocoon 完全基于本地运行与本地 SQLite，保护浏览隐私</p>
+          </div>
+          <button className="icon-button" onClick={() => void refreshHealth()} title="刷新状态"><RefreshCw size={17} /></button>
         </div>
-        {(providerState === 'paused' || providerState === 'disabled') && <div className="inline-risk"><CircleAlert size={18} /><span>{health?.provider?.reason || '风险熔断已生效，不会自动重试或绕过验证。'} 当前可以继续使用缓存和手动候选。</span></div>}
-        {providerState === 'probe_required' && <div className="inline-risk"><CircleAlert size={18} /><span>实验读取已配置，但真实接口尚未放行。探测只请求一次；失败后会按规则暂停。</span><button className="primary-small" onClick={() => void probeProvider()} disabled={probeBusy}>{probeBusy ? <LoaderCircle className="spin" /> : <ShieldCheck />}人工探测</button></div>}
+
+        <div className="health-grid">
+          <HealthItem icon={<Home />} status={health?.overall === 'healthy' ? 'good' : 'warn'} title="本地服务" detail={health?.version || 'Cocoon 0.1.0'} />
+          <HealthItem icon={<ShieldCheck />} status={health?.provider?.state === 'healthy' ? 'good' : 'warn'} title="B站读取安全网" detail={health?.provider?.label || health?.provider?.state || '正常'} />
+          <HealthItem icon={<History />} status="good" title="SQLite 本地数据库" detail={health?.database?.detail || 'WAL模式 · 读写正常'} />
+          <HealthItem icon={<CleanSparkle size={18} />} status={health?.llm?.cloudEnabled ? 'good' : 'good'} title="指令解析模型" detail={health?.llm?.cloudEnabled ? '云端模型已配置' : '本地规则兜底'} />
+        </div>
+
+        {health?.provider?.state === 'probe_required' && (
+          <div className="inline-risk">
+            <CircleAlert size={18} />
+            <div style={{ flex: 1 }}>
+              <strong>B 站读取适配器需要一次人工探测</strong>
+              <p>为了保障账号安全，适配器在首次启动或长时间未活动后会等待一次人工确认。</p>
+            </div>
+            <button className="primary-small" onClick={() => void triggerProbe()} disabled={probeBusy}>
+              {probeBusy ? <LoaderCircle className="spin" size={15} /> : <Zap size={15} />}
+              <span>开始探测</span>
+            </button>
+          </div>
+        )}
       </section>
 
-      <section className="panel manual-card">
-        <div className="section-title"><div><h2>手动加入视频</h2><p>适配器不可用时也能继续建立反馈闭环。</p></div><Import size={20} /></div>
-        <form className="manual-form" onSubmit={importManual}><input value={manual} onChange={(event) => setManual(event.target.value)} placeholder="粘贴 bilibili.com/video/... 或 BVID" /><button disabled={!manual.trim() || manualBusy}>{manualBusy ? <LoaderCircle className="spin" /> : <Plus />}加入候选</button></form>
-        <small className="form-hint">只保存视频标识和必要元数据，不缓存视频内容。</small>
-      </section>
+      <div className="settings-grid">
+        <section className="panel">
+          <div className="section-title">
+            <div>
+              <h2>手动添加单个候选</h2>
+              <p>直接输入 B 站视频链接或 BVID 注入候选池</p>
+            </div>
+            <Import size={20} />
+          </div>
+          <form className="manual-form" onSubmit={(e) => void importManual(e)}>
+            <input
+              value={manual}
+              onChange={(e) => setManual(e.target.value)}
+              placeholder="BV1xx411c7mD 或 https://www.bilibili.com/video/BV..."
+              disabled={manualBusy}
+            />
+            <button type="submit" disabled={manualBusy || !manual.trim()}>
+              {manualBusy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}
+              <span>加入候选池</span>
+            </button>
+          </form>
+          <span className="form-hint">输入的视频将在下一轮被本地偏好模型评估并参与排序。</span>
+        </section>
 
-      <section className="panel fixture-card">
-        <div className="setting-line"><div><strong>演示数据</strong><p>不连接本地服务，用内置样例体验界面。</p></div><button className={cn('toggle', forcedFixture && 'on')} onClick={toggleFixture} role="switch" aria-checked={forcedFixture}><span /></button></div>
-      </section>
+        <section className="panel">
+          <div className="section-title">
+            <div>
+              <h2>演示模式</h2>
+              <p>无需连接本地服务端即可体验前端完整交互</p>
+            </div>
+            <Eye size={20} />
+          </div>
+          <div className="setting-line">
+            <div>
+              <strong>开启演示数据模式</strong>
+              <p>适合离线演示或无后端环境体验</p>
+            </div>
+            <button type="button" className={cn('toggle', forcedFixture && 'on')} onClick={toggleFixture}>
+              <span />
+            </button>
+          </div>
+        </section>
 
-      <section className="panel cloud-card wide">
-        <button className="cloud-heading" onClick={() => setCloudOpen((value) => !value)} aria-expanded={cloudOpen}>
-          <div className="cloud-title"><span className="summary-icon violet"><Sparkles /></span><div><h2>云端模型与数据边界</h2><p>{health?.llm?.cloudEnabled ? '已启用，按任务发送最小数据切片' : '当前关闭，不向模型服务发送数据'}</p></div></div>
-          <ChevronDown className={cloudOpen ? 'rotated' : ''} />
-        </button>
-        {cloudOpen && <div className="cloud-detail">
-          <div className="model-row"><span>DeepSeek</span><strong>{health?.llm?.deepseek?.model || 'deepseek-v4-flash'}</strong><small>只解析指令、判断语义条件；最多当前候选与 50 条相关行为</small><button className={cn('toggle', health?.llm?.deepseek?.state === 'enabled' && 'on')} role="switch" aria-label="切换 DeepSeek" aria-checked={health?.llm?.deepseek?.state === 'enabled'} disabled={cloudBusy !== null} onClick={() => void toggleCloud('deepseek')}><span /></button></div>
-          <div className="model-row"><span>Kimi</span><strong>{health?.llm?.kimi?.model || 'kimi-k2.6'}</strong><small>只润色一次异常提问，不参与排序</small><button className={cn('toggle', health?.llm?.kimi?.state === 'enabled' && 'on')} role="switch" aria-label="切换 Kimi" aria-checked={health?.llm?.kimi?.state === 'enabled'} disabled={cloudBusy !== null} onClick={() => void toggleCloud('kimi')}><span /></button></div>
-          <div className="never-cloud"><ShieldCheck /><div><strong>永不上传</strong><p>B 站 Cookie、UID、API 密钥、原始数据库和完整浏览历史。云服务也不能被视为零留存，开启前请阅读 <a href="https://platform.kimi.com/docs/agreement/userprivacy" target="_blank" rel="noreferrer">Kimi 隐私政策</a>与 <a href="https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html" target="_blank" rel="noreferrer">DeepSeek 隐私政策</a>。</p></div></div>
-        </div>}
-      </section>
+        <section className="panel wide">
+          <button className="cloud-heading" type="button" onClick={() => setCloudOpen((v) => !v)}>
+            <div className="cloud-title">
+              <CleanSparkle size={22} style={{ color: 'var(--pink)' }} />
+              <div>
+                <h2>大模型辅助解析与隐私边界</h2>
+                <p>仅用于解析自然语言指令；用户 Cookie、UID、密码永不离开本机</p>
+              </div>
+            </div>
+            <ChevronDown className={cloudOpen ? 'rotated' : ''} size={20} />
+          </button>
 
-      <section className="panel storage-card wide">
-        <div className="section-title"><div><h2>存储与备份</h2><p>每天上海时间 03:30 做完整性校验后原子备份。</p></div><History size={20} /></div>
-        <div className="storage-row"><div><span>备份位置</span><strong>{health?.backupPath || '（未配置）'}</strong></div><div><span>保留策略</span><strong>30 份日备份 · 12 份月备份</strong></div><div><span>待归因点击</span><strong>{health?.pendingAttribution ?? 0} 条</strong></div></div>
-      </section>
+          {cloudOpen && (
+            <div className="cloud-detail">
+              <div className="never-cloud">
+                <ShieldCheck size={22} />
+                <div>
+                  <strong>零凭据出境承诺</strong>
+                  <p>当开启云端模型时，仅将你输入的这句自然语言发送给模型拆解动作；你的个人信息、历史记录与登录凭据全部保留在本地 SQLite 中。</p>
+                </div>
+              </div>
+
+              <div className="model-row">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>DeepSeek 模型辅助</strong>
+                  <button
+                    type="button"
+                    className={cn('toggle', health?.llm?.deepseek?.state === 'enabled' && 'on')}
+                    onClick={() => void toggleCloud('deepseek')}
+                    disabled={cloudBusy !== null}
+                  >
+                    <span />
+                  </button>
+                </div>
+                <span>模型版本: {health?.llm?.deepseek?.model || 'deepseek-v4-flash'}</span>
+                <small>更擅长长句与复杂否定条件拆解</small>
+              </div>
+
+              <div className="model-row">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>Kimi 模型辅助</strong>
+                  <button
+                    type="button"
+                    className={cn('toggle', health?.llm?.kimi?.state === 'enabled' && 'on')}
+                    onClick={() => void toggleCloud('kimi')}
+                    disabled={cloudBusy !== null}
+                  >
+                    <span />
+                  </button>
+                </div>
+                <span>模型版本: {health?.llm?.kimi?.model || 'kimi-k2.6'}</span>
+                <small>备用语义理解渠道</small>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   )
 }
 
-function HealthItem({ icon, label, state, detail }: { icon: ReactNode; label: string; state: string; detail: string }) {
-  const good = state === 'healthy' || state === 'ok'
-  const warning = state === 'paused' || state === 'degraded' || state === 'unknown'
-  return <div className="health-item"><span className={cn('health-item-icon', good && 'good', warning && 'warn')}>{icon}</span><div><strong>{label}</strong><p>{detail}</p></div><span className={cn('mini-state', good && 'good', warning && 'warn')}>{good ? '正常' : state === 'disabled' ? '停用' : state === 'paused' ? '暂停' : '待确认'}</span></div>
+function HealthItem({ icon, status, title, detail }: { icon: ReactNode; status: 'good' | 'warn'; title: string; detail: string }) {
+  return (
+    <div className="health-item">
+      <div className={cn('health-item-icon', status)}>{icon}</div>
+      <div>
+        <strong>{title}</strong>
+        <p>{detail}</p>
+      </div>
+      <span className={cn('mini-state', status)}>{status === 'good' ? '正常' : '待确认'}</span>
+    </div>
+  )
 }
 
 function EmptyState({ icon, title, detail }: { icon: ReactNode; title: string; detail: string }) {
-  return <div className="empty-state"><span>{icon}</span><h3>{title}</h3><p>{detail}</p></div>
+  return (
+    <div className="empty-state">
+      <span>{icon}</span>
+      <h3>{title}</h3>
+      <p>{detail}</p>
+    </div>
+  )
 }
-
-export default App

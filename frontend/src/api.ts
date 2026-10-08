@@ -12,7 +12,7 @@ import type {
   FeedCandidate,
   FeedFilterStatus,
   FeedRun,
-  ManualCandidateResult,
+  ManualPreferenceInput,
   Metrics,
   ParsedInstruction,
   PreferenceCollection,
@@ -243,12 +243,19 @@ function normalizePreferences(rawValue: unknown): PreferenceCollection {
               : confidence < 0.75 ? 'weak' : 'active'
       const predicate = rec(item.predicate)
       const scopeValue = str(item.label ?? item.scope_value ?? predicate.scope_value ?? predicate.value, `偏好 ${index + 1}`)
+      const scopeType = str(item.scope_type ?? predicate.scope_type ?? 'tag')
+      const hardFilter = item.hard_filter === true || item.hard_filter === 1
+      const active = item.active !== false && item.active !== 0
       return {
         id: str(item.id ?? item.preference_id, `preference-${index}`),
         label: scopeValue,
         direction,
+        scopeType,
+        scopeValue,
+        hardFilter,
+        active,
         lifecycle: str(item.lifecycle) === 'next_run' ? 'next_feed' : 'long_term',
-        weight: Math.abs(num(item.weight)) * (direction === 'negative' ? -1 : 1),
+        weight: Math.abs(num(item.weight, 0.7)) * (direction === 'negative' ? -1 : 1),
         alpha: num(item.alpha, 2),
         beta: num(item.beta, 2),
         confidence,
@@ -295,9 +302,33 @@ function normalizeQuestion(rawValue: unknown): AnomalyQuestion | null {
 
 function normalizeMetrics(rawValue: unknown): Metrics {
   const raw = rec(rawValue)
+  const satisfaction = rec(raw.satisfaction)
+  const engagement = rec(raw.engagement)
+  const utility = rec(raw.utility)
+  const satisfactionDaily = Array.isArray(satisfaction.daily) ? satisfaction.daily : []
+  const engagementDaily = Array.isArray(engagement.daily) ? engagement.daily : []
+  const utilityDaily = Array.isArray(utility.daily) ? utility.daily : []
   const dailyRaw = Array.isArray(raw.daily) ? raw.daily : Array.isArray(raw.series) ? raw.series : []
   const reasonsRaw = Array.isArray(raw.reasons) ? raw.reasons : []
   return {
+    satisfaction: {
+      worth: num(satisfaction.worth),
+      rated: num(satisfaction.rated),
+      worthRate: typeof (satisfaction.worth_rate ?? satisfaction.worthRate) === 'number' ? num(satisfaction.worth_rate ?? satisfaction.worthRate) : null,
+      daily: satisfactionDaily.map((value) => { const day = rec(value); return { date: str(day.date), worth: num(day.worth), ratings: num(day.ratings), worthRate: typeof (day.worth_rate ?? day.worthRate) === 'number' ? num(day.worth_rate ?? day.worthRate) : null } }),
+    },
+    engagement: {
+      averageWatchReward: typeof (engagement.average_watch_reward ?? engagement.averageWatchReward) === 'number' ? num(engagement.average_watch_reward ?? engagement.averageWatchReward) : null,
+      outcomes: num(engagement.outcomes),
+      seriousImpressions: num(engagement.serious_impressions ?? engagement.seriousImpressions),
+      coverageRate: num(engagement.coverage_rate ?? engagement.coverageRate),
+      daily: engagementDaily.map((value) => { const day = rec(value); return { date: str(day.date), outcomes: num(day.outcomes), averageWatchReward: typeof (day.average_watch_reward ?? day.averageWatchReward) === 'number' ? num(day.average_watch_reward ?? day.averageWatchReward) : null, coverageRate: num(day.coverage_rate ?? day.coverageRate) } }),
+    },
+    utility: {
+      score: num(utility.score ?? raw.average_reward),
+      seriousImpressions: num(utility.serious_impressions ?? utility.seriousImpressions ?? raw.effective_impressions),
+      daily: utilityDaily.map((value) => { const day = rec(value); return { date: str(day.date), score: num(day.score), impressions: num(day.impressions) } }),
+    },
     activeDays: num(raw.active_days ?? raw.activeDays),
     validImpressions: num(raw.valid_impressions ?? raw.validImpressions ?? raw.impressions),
     attributedWatches: num(raw.attributed_watches ?? raw.attributedWatches ?? raw.watches),
@@ -433,6 +464,32 @@ export const api = {
   getPreferences: () => withFixture(
     async () => normalizePreferences(await request<unknown>('/preferences')),
     () => fixturePreferences,
+  ),
+
+  togglePreference: (preferenceId: string) => writeOrFixture(
+    () => request<{ ok: boolean; preference?: unknown }>(`/preferences/${encodeURIComponent(preferenceId)}/toggle`, { method: 'POST' }),
+    () => ({ ok: true }),
+  ),
+
+  deletePreference: (preferenceId: string) => writeOrFixture(
+    () => request<{ ok: boolean; deleted?: boolean }>(`/preferences/${encodeURIComponent(preferenceId)}/delete`, { method: 'POST' }),
+    () => ({ ok: true }),
+  ),
+
+  updatePreference: (preferenceId: string, updates: { weight?: number; hard_filter?: boolean }) => writeOrFixture(
+    () => request<{ ok: boolean; preference?: unknown }>(`/preferences/${encodeURIComponent(preferenceId)}/update`, {
+      method: 'POST',
+      body: JSON.stringify(updates),
+    }),
+    () => ({ ok: true }),
+  ),
+
+  createManualPreference: (input: ManualPreferenceInput) => writeOrFixture(
+    () => request<{ ok: boolean; preference_id?: string }>('/preferences/manual', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+    () => ({ ok: true, preference_id: `fixture-pref-${Date.now()}` }),
   ),
 
   rollbackPreview: (targetAt: string) => withFixture(

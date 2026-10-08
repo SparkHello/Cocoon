@@ -27,6 +27,8 @@ class EventType(StrEnum):
     LESS = "LESS"
     DISLIKE = "DISLIKE"
     WATCH = "WATCH"
+    SATISFACTION = "SATISFACTION"
+    POLICY_FEEDBACK = "POLICY_FEEDBACK"
 
 
 class ClientEvent(APIModel):
@@ -273,3 +275,19 @@ class WatchHistoryItem(APIModel):
     duration: int
     viewed_at: int
     source_id: str | None = None
+
+
+class PreferenceUpdateRequest(APIModel):
+    weight: float | None = Field(default=None, ge=0, le=1)
+    hard_filter: bool | None = None
+
+
+class PreferenceManualRequest(APIModel):
+    polarity: Literal["positive", "negative"] = "positive"
+    scope_type: Literal["tag", "up", "tname", "duration", "cluster", "semantic"] = "tag"
+    scope_value: str = Field(min_length=1, max_length=200)
+    weight: float = Field(default=0.7, ge=0, le=1)
+    hard_filter: bool = False
+    lifecycle: Literal["next_run", "persistent"] = "persistent"
+    condition: str = ""
+    exceptions: list[dict[str, Any]] = Field(default_factory=list)

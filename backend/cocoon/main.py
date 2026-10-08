@@ -54,17 +54,30 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     settings = settings or Settings.from_env()
     settings.ensure_runtime_dirs()
     db = database or Database(settings.database_path)
+    db.initialize()
     preferences = PreferenceService(db)
     bili = BiliReadProvider(db, enabled=settings.experimental_bili_enabled)
+    deepseek_enabled = settings.deepseek_enabled
+    kimi_enabled = settings.kimi_enabled
+    try:
+        saved_ds = db.scalar("SELECT value_json FROM app_settings WHERE key='cloud.deepseek.enabled'")
+        if saved_ds is not None:
+            deepseek_enabled = saved_ds.strip().lower() in {'"true"', "true", "1"}
+        saved_kimi = db.scalar("SELECT value_json FROM app_settings WHERE key='cloud.kimi.enabled'")
+        if saved_kimi is not None:
+            kimi_enabled = saved_kimi.strip().lower() in {'"true"', "true", "1"}
+    except Exception:
+        pass
+
     deepseek = DeepSeekAdapter(
         model=settings.deepseek_model,
         base_url=settings.deepseek_base_url,
-        enabled=settings.deepseek_enabled,
+        enabled=deepseek_enabled,
     )
     kimi = KimiAdapter(
         model=settings.kimi_model,
         base_url=settings.kimi_base_url,
-        enabled=settings.kimi_enabled,
+        enabled=kimi_enabled,
     )
     fixture = FixtureProvider(settings.fixture_path)
     questions = QuestionService(db, preferences, kimi, deepseek)
@@ -101,7 +114,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         db.initialize()
         preferences.rebuild()
-        services.events.rebuild_posteriors()
+        services.events.migrate_v7()
         services.questions.rebuild_states()
         for key, adapter in (
             ("cloud.deepseek.enabled", services.deepseek),
@@ -194,6 +207,9 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         async def root() -> JSONResponse:
             return JSONResponse({"name": "Cocoon", "status": "backend-ready"})
     return application
+
+
+app = create_app()
 
 
 def run() -> None:

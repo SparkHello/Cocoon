@@ -14,6 +14,7 @@ EVENT_TYPES = {
     "CONFIRMED",
     "EVIDENCE_ADDED",
     "EVIDENCE_SET",
+    "EVIDENCE_REBASED",
     "WEIGHT_CHANGED",
     "DEACTIVATED",
     "REACTIVATED",
@@ -228,8 +229,17 @@ class PreferenceService:
                 }
             else:
                 ledger.pop(evidence_id, None)
+        elif event_type == "EVIDENCE_REBASED":
+            # v7 clears legacy additive behavior mass while preserving the
+            # user's declared rule and every immutable event that led to it.
+            state["alpha"] = max(1e-9, float(payload.get("alpha", state["alpha"])))
+            state["beta"] = max(1e-9, float(payload.get("beta", state["beta"])))
+            state["evidence_count"] = max(0.0, float(payload.get("evidence_count", 0)))
+            state["_evidence_state"] = {}
         elif event_type == "WEIGHT_CHANGED":
             state["weight"] = clamp(float(payload["weight"]))
+            if "hard_filter" in payload:
+                state["hard_filter"] = int(bool(payload["hard_filter"]))
         elif event_type in {"DEACTIVATED", "SUPERSEDED", "EXPIRED"}:
             state["active"] = 0
         elif event_type == "REACTIVATED":
@@ -278,6 +288,56 @@ class PreferenceService:
                 ),
             )
 
+    def rebase_behavior_evidence_in_transaction(self, connection: Any) -> int:
+        """Append one v7 baseline event per current preference.
+
+        Replaying only declaration/rule lifecycle events recovers the user's
+        stated prior without deleting any legacy behavior facts. The appended
+        rebase then becomes an auditable boundary for canonical v7 evidence.
+        """
+        rows = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT * FROM preference_events ORDER BY occurred_at,seq"
+            ).fetchall()
+        ]
+        baseline: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row["event_type"] in {
+                "EVIDENCE_ADDED",
+                "EVIDENCE_SET",
+                "EVIDENCE_REBASED",
+            }:
+                continue
+            self._apply_event(baseline, row)
+        current_ids = {
+            str(row["id"])
+            for row in connection.execute("SELECT id FROM preferences_current").fetchall()
+        }
+        timestamp = now_ms()
+        appended = 0
+        for preference_id in sorted(current_ids):
+            state = baseline.get(preference_id)
+            if not state:
+                continue
+            self.append_in_transaction(
+                connection,
+                preference_id,
+                "EVIDENCE_REBASED",
+                {
+                    "alpha": float(state["alpha"]),
+                    "beta": float(state["beta"]),
+                    "evidence_count": float(state.get("evidence_count", 0)),
+                    "projection_version": 7,
+                },
+                source="migration_v7",
+                occurred_at=timestamp,
+            )
+            appended += 1
+        if appended:
+            self.rebuild_in_transaction(connection)
+        return appended
+
     def rebuild(self) -> list[dict[str, Any]]:
         with self.db.transaction() as connection:
             self.rebuild_in_transaction(connection)
@@ -298,6 +358,7 @@ class PreferenceService:
             "CONFIRMED": "用户确认偏好",
             "EVIDENCE_ADDED": "新增行为证据",
             "EVIDENCE_SET": "同步已验证互动证据",
+            "EVIDENCE_REBASED": "按可信结果重基行为证据",
             "WEIGHT_CHANGED": "调整偏好权重",
             "DEACTIVATED": "停用偏好",
             "REACTIVATED": "重新启用偏好",
@@ -580,3 +641,87 @@ class PreferenceService:
                 )
             self.rebuild_in_transaction(connection)
         return {"rollback_group": group, "changes": preview["changes"], "items": self.list()}
+
+    def toggle(self, preference_id: str) -> dict[str, Any]:
+        row = self.db.fetch_one("SELECT * FROM preferences_current WHERE id=?", (preference_id,))
+        if not row:
+            raise KeyError(preference_id)
+        is_active = bool(row["active"])
+        event_type = "DEACTIVATED" if is_active else "REACTIVATED"
+        self.append_event(
+            preference_id,
+            event_type,
+            {"manual": True},
+            source="user",
+        )
+        updated = self.db.fetch_one("SELECT * FROM preferences_current WHERE id=?", (preference_id,))
+        return _public_state(updated) if updated else {}
+
+    def delete(self, preference_id: str) -> dict[str, Any]:
+        row = self.db.fetch_one("SELECT * FROM preferences_current WHERE id=?", (preference_id,))
+        if not row:
+            raise KeyError(preference_id)
+        self.append_event(
+            preference_id,
+            "DEACTIVATED",
+            {"deleted": True},
+            source="user",
+        )
+        return {"deleted": True, "id": preference_id}
+
+    def update_preference(
+        self,
+        preference_id: str,
+        *,
+        weight: float | None = None,
+        hard_filter: bool | None = None,
+    ) -> dict[str, Any]:
+        row = self.db.fetch_one("SELECT * FROM preferences_current WHERE id=?", (preference_id,))
+        if not row:
+            raise KeyError(preference_id)
+        payload: dict[str, Any] = {}
+        if weight is not None:
+            payload["weight"] = clamp(float(weight))
+        if hard_filter is not None:
+            payload["hard_filter"] = bool(hard_filter)
+        if not payload:
+            return _public_state(row)
+        if "weight" not in payload:
+            payload["weight"] = float(row["weight"])
+        self.append_event(
+            preference_id,
+            "WEIGHT_CHANGED",
+            payload,
+            source="user",
+        )
+        updated = self.db.fetch_one("SELECT * FROM preferences_current WHERE id=?", (preference_id,))
+        return _public_state(updated) if updated else {}
+
+    def create_manual(
+        self,
+        *,
+        polarity: str,
+        scope_type: str,
+        scope_value: str,
+        weight: float = 0.7,
+        hard_filter: bool = False,
+        lifecycle: str = "persistent",
+        condition: str = "",
+        exceptions: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
+        action = InstructionAction(
+            polarity=polarity,
+            scope_type=scope_type,
+            scope_value=scope_value,
+            weight=weight,
+            hard_filter=hard_filter,
+            condition=condition,
+            exceptions=list(exceptions),
+        )
+        ids = self.create_from_actions(
+            [action],
+            lifecycle=lifecycle,
+            source="stated",
+            evidence_id=new_id("manual_pref"),
+        )
+        return ids[0] if ids else ""

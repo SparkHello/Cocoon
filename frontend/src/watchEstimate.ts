@@ -5,9 +5,9 @@ import { enqueueEvent } from './eventQueue'
 const ARM_WINDOW_MS = 20_000
 const MIN_AWAY_MS = 30_000
 const AWAY_SLACK_SECONDS = 120
-const AUTO_SIGNAL_QUALITY = 0.6
+const AUTO_SIGNAL_QUALITY = 0.42
 // 离开明显超过视频时长时，"看完"与"被打断"无法区分，进一步降权。
-const AMBIGUOUS_SIGNAL_QUALITY = 0.45
+const AMBIGUOUS_SIGNAL_QUALITY = 0.315
 const FINISH_TOLERANCE = 1.15
 const FINISH_SLACK_SECONDS = 30
 const AUTO_ATTRIBUTION_CONFIDENCE = 0.7
@@ -52,7 +52,7 @@ function settle() {
   const watchSeconds = Math.min(awaySeconds, current.duration)
   const ambiguousFinish =
     awaySeconds > current.duration * FINISH_TOLERANCE + FINISH_SLACK_SECONDS
-  enqueueEvent(current.impressionId, 'WATCH', {
+  const observationId = enqueueEvent(current.impressionId, 'WATCH', {
     watch_seconds: watchSeconds,
     duration: current.duration,
     run_id: current.runId,
@@ -62,10 +62,17 @@ function settle() {
     away_seconds: awaySeconds,
     signal_quality: ambiguousFinish ? AMBIGUOUS_SIGNAL_QUALITY : AUTO_SIGNAL_QUALITY,
     attribution_confidence: AUTO_ATTRIBUTION_CONFIDENCE,
+    estimate_ambiguous: ambiguousFinish,
   })
   window.dispatchEvent(
     new CustomEvent('cocoon:watch-estimated', {
-      detail: { impressionId: current.impressionId, watchSeconds },
+      detail: {
+        impressionId: current.impressionId,
+        watchSeconds,
+        duration: current.duration,
+        watchObservationId: observationId,
+        ambiguous: ambiguousFinish,
+      },
     }),
   )
 }

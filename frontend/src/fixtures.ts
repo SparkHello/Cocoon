@@ -136,6 +136,31 @@ export const fixtureQuestion: AnomalyQuestion = {
 }
 
 export const fixtureMetrics: Metrics = {
+  satisfaction: {
+    worth: 14,
+    rated: 20,
+    worthRate: 0.7,
+    daily: [
+      { date: '07-09', worth: 2, ratings: 3, worthRate: 2 / 3 },
+      { date: '07-10', worth: 0, ratings: 0, worthRate: null },
+      { date: '07-11', worth: 3, ratings: 4, worthRate: 0.75 },
+      { date: '07-12', worth: 4, ratings: 5, worthRate: 0.8 },
+      { date: '07-13', worth: 2, ratings: 3, worthRate: 2 / 3 },
+      { date: '07-14', worth: 3, ratings: 5, worthRate: 0.6 },
+    ],
+  },
+  engagement: {
+    averageWatchReward: 0.63,
+    outcomes: 27,
+    seriousImpressions: 268,
+    coverageRate: 27 / 268,
+    daily: [],
+  },
+  utility: {
+    score: 0.064,
+    seriousImpressions: 268,
+    daily: [],
+  },
   activeDays: 4,
   validImpressions: 268,
   attributedWatches: 27,

@@ -133,3 +133,38 @@ def test_stale_rollback_preview_is_rejected(preference_service: PreferenceServic
 
     with pytest.raises(ValueError, match="预览已过期"):
         preference_service.rollback(created_at, preview["preview_token"])
+
+
+def test_preference_crud_operations(preference_service: PreferenceService) -> None:
+    # 1. Create manual rule
+    pref_id = preference_service.create_manual(
+        polarity="positive",
+        scope_type="tag",
+        scope_value="数码测评",
+        weight=0.85,
+        hard_filter=False,
+        lifecycle="persistent",
+    )
+    assert pref_id
+    item = preference_service.list()[0]
+    assert item["id"] == pref_id
+    assert item["scope_value"] == "数码测评"
+    assert item["active"] == 1
+    assert item["weight"] == pytest.approx(0.85)
+
+    # 2. Toggle active state
+    updated = preference_service.toggle(pref_id)
+    assert updated["active"] == 0
+
+    re_updated = preference_service.toggle(pref_id)
+    assert re_updated["active"] == 1
+
+    # 3. Update weight and hard_filter
+    modified = preference_service.update_preference(pref_id, weight=0.95, hard_filter=True)
+    assert modified["weight"] == pytest.approx(0.95)
+    assert modified["hard_filter"] == 1
+
+    # 4. Delete preference
+    del_res = preference_service.delete(pref_id)
+    assert del_res["deleted"] is True
+    assert preference_service.list()[0]["active"] == 0
