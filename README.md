@@ -54,7 +54,7 @@ Copy-Item .env.example .env
 ## 数据与密钥
 
 - SQLite 默认位置：`./data/cocoon.sqlite3`
-- 默认备份目录：`D:\CocoonBackups`
+- 备份目录：由 `COCOON_BACKUP_DIR` 指定；示例为 `./data/backups`，Windows 未配置时默认 `D:\CocoonBackups`，其他平台为 `data/backups`
 - Cookie/API Key 不写入数据库、前端事件或日志。
 - 正常使用应把 Cookie/API Key 放入 Windows Credential Manager；`.env` 主要保存开关、模型名和路径，空白密钥字段仅作为本机开发回退，不能提交真实值。
 - 云模型仅接收按任务切片的公开候选元数据、用户指令和必要行为摘要。
@@ -81,3 +81,7 @@ Copy-Item .env.example .env
 ```
 
 更详细的接口、数据表和运行状态可在应用的“设置/健康”页查看。
+
+## 许可
+
+本项目以 [GNU Affero General Public License v3.0](LICENSE) 发布。
